@@ -1,2244 +1,1976 @@
 """
-AgriPulse — AI Agricultural Market Price & Farmgate Strategy Intelligence
+Acequia Intelligence — Autonomous Agricultural Water Allocation Simulator
 =========================================================================
-Single-file Streamlit application. No API keys. No network calls at runtime.
-All prices are SYNTHETIC and clearly labeled as simulated.
+Single-file Streamlit application. Synthetic farm, live drought simulation,
+four allocation strategies compared side-by-side, FAO-56-style demand model,
+SciPy LP optimization, mass-balance validation, agent recommendations, a
+human approval gate backed by local SQLite, and a LIVE FIELD CAMERA view.
 
-Quickstart
-----------
+Field camera asset:
+    Save the smart-irrigation photo as  farm_scene.jpg  next to this file and
+    it becomes the live camera feed (graded + overlaid with live telemetry).
+    Until then, a fully live SVG recreation of the same scene is streamed.
+
+Run:
     pip install -r requirements.txt
-    streamlit run app.py --server.headless true
+    streamlit run app.py
 
-Feature map
------------
-  📡 Live market      : auto-running simulated price feed (pause / speed / volatility /
-                        drift / shocks / reseed / commit-to-ledger / export).
-  🗺 Market explorer  : cleaning report, market & crop dashboards, farmgate-vs-wholesale
-                        spread, regional premium heatmap, seasonality, trend stats.
-  🔮 Forecast lab     : configurable models (seasonal naïve, moving average, drift,
-                        Ridge lag-ML, Holt-Winters) with empirical uncertainty bands,
-                        chronological holdout evaluation vs simple baselines.
-  🧮 Scenario planner : farmgate / local / transport / storage scenarios under bearish,
-                        base, bullish or custom assumptions; net-revenue ranking,
-                        waterfall, tornado sensitivity, break-even, saved snapshots,
-                        Markdown/CSV export.
-  🗂 Data & evidence  : CSV ingestion (permitted public exports), manual entry,
-                        search/filter/sort, bulk delete + undo, inline edit,
-                        per-observation source ledger, audit trail, SQLite persistence.
-
-Governance
-----------
-  * Observed data, model predictions and user assumptions are kept visually separate.
-  * Nothing here guarantees future prices or profits.
-  * Local SQLite ledger (agripulse.db); audit capped at 500 events; nothing leaves
-    this machine. Reproducible: seed + data fingerprint + library versions in exports.
+No API keys. No network calls. All data is synthetic and clearly labeled.
+SIMULATION ONLY — nothing here operates real irrigation hardware.
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import html
-import importlib.metadata as im
-import inspect
-import io
 import json
 import math
-import os
-import re
+import random
 import sqlite3
-import time
-import warnings
-from collections import deque
-from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
-
-os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
+from textwrap import dedent
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.io as pio
 import streamlit as st
-from sklearn.linear_model import Ridge
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-
-warnings.filterwarnings("ignore")
-try:
-    from statsmodels.tsa.holtwinters import ExponentialSmoothing
-    HAS_SM = True
-except Exception:
-    HAS_SM = False
-
-# ----------------------------------------------------------------------------- theme
-_THEME_TOML = """[theme]
-base = "dark"
-primaryColor = "#a3e635"
-backgroundColor = "#0c1210"
-secondaryBackgroundColor = "#16211b"
-textColor = "#eef3ea"
-font = "sans serif"
-
-[server]
-headless = true
-runOnSave = false
-
-[browser]
-gatherUsageStats = false
-"""
-try:
-    _cfg = Path(".streamlit/config.toml")
-    if not _cfg.exists() or _cfg.read_text(encoding="utf-8") != _THEME_TOML:
-        _cfg.parent.mkdir(parents=True, exist_ok=True)
-        _cfg.write_text(_THEME_TOML, encoding="utf-8")
-except Exception:
-    pass  # read-only FS: CSS fallback still applies
-
-PAL = {
-    "bg": "#0c1210", "surf": "#121b16", "card": "#141f19", "border": "#26382e",
-    "ink": "#eef3ea", "mut": "#9db3a4", "leaf": "#4ade80", "lime": "#a3e635",
-    "amber": "#fbbf24", "sky": "#38bdf8", "berry": "#e879f9", "teal": "#2dd4bf",
-    "rose": "#fb7185", "red": "#f87171",
-}
-CHART_HUES = [PAL["leaf"], PAL["amber"], PAL["sky"], PAL["berry"], PAL["teal"], PAL["lime"], PAL["rose"]]
-
-_tpl = go.layout.Template()
-_tpl.layout = go.Layout(
-    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-    font=dict(family="Inter, system-ui, sans-serif", color="#dfe9dc", size=12),
-    colorway=CHART_HUES,
-    xaxis=dict(gridcolor="#1e2c26", zerolinecolor="#2a3a31", linecolor="#2a3a31"),
-    yaxis=dict(gridcolor="#1e2c26", zerolinecolor="#2a3a31", linecolor="#2a3a31"),
-    legend=dict(orientation="h", y=1.14, x=0, bgcolor="rgba(0,0,0,0)"),
-    margin=dict(l=10, r=10, t=36, b=10),
-    hoverlabel=dict(bgcolor="#16211b", bordercolor="#3c5a45", font=dict(color="#eef3ea")),
-)
-pio.templates["agripulse"] = _tpl
-pio.templates.default = "agripulse"
-CHART_CFG = {"displaylogo": False, "responsive": True,
-             "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"]}
-
-# ----------------------------------------------------------------------------- domain
-FG = "Farmgate (Nashik rural)"
-MARKETS: dict[str, dict[str, Any]] = {
-    FG:               dict(short="Farmgate", region="Nashik Rural", km=0,    mult=0.78, arr=35,   color=PAL["lime"],  farmgate=True),
-    "Nashik APMC":    dict(short="Nashik",   region="Nashik",       km=18,   mult=1.00, arr=420,  color=PAL["leaf"],  farmgate=False),
-    "Pune Gultekdi":  dict(short="Pune",     region="Pune",         km=212,  mult=1.06, arr=610,  color=PAL["sky"],   farmgate=False),
-    "Mumbai Vashi":   dict(short="Vashi",    region="Mumbai Metro", km=168,  mult=1.11, arr=780,  color=PAL["amber"], farmgate=False),
-    "Delhi Azadpur":  dict(short="Delhi",    region="Delhi NCR",    km=1385, mult=1.17, arr=1150, color=PAL["berry"], farmgate=False),
-}
-CROPS: dict[str, dict[str, Any]] = {
-    "Tomato": dict(emoji="🍅", base=1450, amp=950, peak=210, sigma=0.055, tick=0.010,
-                   color=PAL["rose"],  rent=1.40, shrink=6.0,  mode="Cold room"),
-    "Onion":  dict(emoji="🧅", base=1650, amp=700, peak=300, sigma=0.035, tick=0.006,
-                   color=PAL["berry"], rent=0.35, shrink=2.5,  mode="Ambient shed"),
-    "Potato": dict(emoji="🥔", base=1250, amp=380, peak=250, sigma=0.022, tick=0.004,
-                   color=PAL["amber"], rent=1.10, shrink=1.2,  mode="Cold storage"),
-    "Maize":  dict(emoji="🌽", base=2150, amp=260, peak=90,  sigma=0.012, tick=0.0025,
-                   color=PAL["lime"],  rent=0.22, shrink=0.15, mode="Dry godown"),
-}
-DEFAULT_SEED = 20261213
-HISTORY_DAYS = 960
-DB_PATH = Path("agripulse.db")
-MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-OBS_COLS = ["obs_id", "date", "market", "region", "crop", "price", "arrivals", "grade",
-            "source_id", "kind", "flag", "ingested_at"]
-SRC_COLS = ["source_id", "name", "type", "license", "url", "retrieved_at", "reliability", "notes"]
-SNAIVE = "Seasonal naïve (52w)"
-MODEL_NAMES = [SNAIVE, "Moving average (8w)", "Drift (26w)", "Ridge lag ML", "Holt-Winters (52w)"]
-
-
-def crop_cfg(name: str) -> dict[str, Any]:
-    return CROPS.get(name, dict(emoji="🌱", base=1500, amp=300, peak=180, sigma=0.03, tick=0.005,
-                                color=PAL["teal"], rent=0.60, shrink=2.0, mode="General godown"))
-
-
-def market_cfg(name: str) -> dict[str, Any]:
-    return MARKETS.get(name, dict(short=name[:10], region="Custom", km=120, mult=1.0, arr=200,
-                                  color=PAL["teal"], farmgate=False))
-
-
-# ----------------------------------------------------------------------------- format helpers
-def esc(s: Any) -> str:
-    return html.escape(str(s))
-
-
-def fmt_inr(v: float) -> str:
-    """Indian-grouped rupee formatting, e.g. ₹1,23,456."""
-    neg = v < 0
-    s = str(int(round(abs(v))))
-    if len(s) > 3:
-        head, tail = s[:-3], s[-3:]
-        head = re.sub(r"\B(?=(\d{2})+(?!\d))", ",", head)
-        s = head + "," + tail
-    return ("−₹" if neg else "₹") + s
-
-
-def fmt_pct(v: float, dec: int = 1) -> str:
-    return f"{v:+.{dec}f}%"
-
-
-def spark_svg(vals: list[float] | np.ndarray, color: str, w: int = 130, h: int = 34) -> str:
-    v = np.asarray(list(vals), dtype=float)
-    if v.size < 2:
-        v = np.array([0.0, 0.0])
-    lo, hi = float(v.min()), float(v.max())
-    rng = hi - lo if hi > lo else 1.0
-    xs = np.linspace(2, w - 4, v.size)
-    ys = h - 4 - (v - lo) / rng * (h - 9)
-    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
-    area = f"2,{h - 2} {pts} {w - 4},{h - 2}"
-    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" style="display:block">'
-            f'<polygon points="{area}" fill="{color}" fill-opacity="0.12"/>'
-            f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2" '
-            f'stroke-linejoin="round" stroke-linecap="round"/>'
-            f'<circle cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="2.6" fill="{color}"/></svg>')
-
-
-def kpi_card(label: str, value: str, sub: str = "", tone: str = "ink",
-             delay: int = 0, spark: str = "") -> str:
-    return (f'<div class="ap-card" style="animation-delay:{delay}ms">'
-            f'<div class="ap-k-label">{esc(label)}</div>'
-            f'<div class="ap-k-value" style="color:{PAL.get(tone, PAL["ink"])}">{value}</div>'
-            f'<div class="ap-k-sub">{sub}</div>{spark}</div>')
-
-
-def grid(cards: list[str]) -> str:
-    return '<div class="ap-grid">' + "".join(cards) + "</div>"
-
-
-def sec(title: str, icon: str = "") -> None:
-    st.markdown(f'<div class="ap-sec"><span class="bar"></span>'
-                f'<h3>{icon} {esc(title)}</h3></div>', unsafe_allow_html=True)
-
-
-def note(text: str) -> None:
-    st.markdown(f'<div class="ap-note">{text}</div>', unsafe_allow_html=True)
-
-
-def stretch(fn: Callable) -> dict[str, Any]:
-    """Version-tolerant full-width kwarg for st.dataframe / st.plotly_chart / buttons."""
-    try:
-        if "width" in inspect.signature(fn).parameters:
-            return {"width": "stretch"}
-    except Exception:
-        pass
-    return {"use_container_width": True}
-
-
-def _now() -> str:
-    return datetime.now().strftime("%H:%M:%S")
-
-
-def md_table(df: pd.DataFrame) -> str:
-    cols = list(df.columns)
-    out = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, r in df.iterrows():
-        out.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
-    return "\n".join(out)
-
-
-def env_versions() -> dict[str, str]:
-    out = {"python": os.sys.version.split()[0]}
-    for pkg in ["streamlit", "pandas", "numpy", "scikit-learn", "statsmodels", "plotly"]:
-        try:
-            out[pkg] = im.version(pkg)
-        except Exception:
-            out[pkg] = "n/a"
-    return out
-
-
-# ----------------------------------------------------------------------------- persistence
-def db() -> sqlite3.Connection:
-    return sqlite3.connect(DB_PATH)
-
-
-def db_exec(sql: str, params: tuple = ()) -> None:
-    with contextlib.closing(db()) as c:
-        c.execute(sql, params)
-        c.commit()
-
-
-def db_df(sql: str, params: tuple = ()) -> pd.DataFrame:
-    with contextlib.closing(db()) as c:
-        return pd.read_sql_query(sql, c, params=params)
-
-
-def db_insert_obs(df: pd.DataFrame) -> None:
-    rows = df[OBS_COLS].itertuples(index=False, name=None)
-    sql = (f"INSERT OR REPLACE INTO observations ({','.join(OBS_COLS)}) "
-           f"VALUES ({','.join(['?'] * len(OBS_COLS))})")
-    with contextlib.closing(db()) as c:
-        c.executemany(sql, [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]),
-                             float(r[5]) if pd.notna(r[5]) else None,
-                             float(r[6]) if pd.notna(r[6]) else None,
-                             str(r[7]), str(r[8]), str(r[9]), str(r[10]), str(r[11]))
-                            for r in rows])
-        c.commit()
-
-
-def register_source(source_id: str, name: str, typ: str, license_: str, url: str,
-                    reliability: float, notes: str) -> None:
-    db_exec(f"INSERT OR REPLACE INTO sources ({','.join(SRC_COLS)}) VALUES (?,?,?,?,?,?,?,?)",
-            (source_id, name, typ, license_, url,
-             datetime.now().isoformat(timespec="seconds"), float(reliability), notes))
-
-
-def add_audit(action: str, detail: str) -> None:
-    db_exec("INSERT INTO audit (ts, action, detail) VALUES (?,?,?)",
-            (datetime.now().isoformat(timespec="seconds"), action, detail[:400]))
-    db_exec("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT 500)")
-
-
-def meta_get(key: str, default: str = "") -> str:
-    d = db_df("SELECT value FROM meta WHERE key=?", (key,))
-    return str(d.iloc[0, 0]) if len(d) else default
-
-
-def meta_set(key: str, value: str) -> None:
-    db_exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)", (key, value))
-
-
-def init_db() -> None:
-    with contextlib.closing(db()) as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS observations (
-            obs_id TEXT PRIMARY KEY, date TEXT, market TEXT, region TEXT, crop TEXT,
-            price REAL, arrivals REAL, grade TEXT, source_id TEXT, kind TEXT,
-            flag TEXT, ingested_at TEXT);
-        CREATE INDEX IF NOT EXISTS ix_obs ON observations (crop, market, date);
-        CREATE TABLE IF NOT EXISTS sources (
-            source_id TEXT PRIMARY KEY, name TEXT, type TEXT, license TEXT, url TEXT,
-            retrieved_at TEXT, reliability REAL, notes TEXT);
-        CREATE TABLE IF NOT EXISTS audit (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, action TEXT, detail TEXT);
-        CREATE TABLE IF NOT EXISTS scenarios (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, name TEXT,
-            crop TEXT, payload TEXT);
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-        """)
-        c.commit()
-
-
-def _seed_db(seed: int) -> None:
-    df = generate_synthetic(seed)
-    register_source(f"SRC-GEN-{seed}", f"Synthetic generator v1 (seed {seed})",
-                    "synthetic-generator", "Synthetic data — CC0-style, generated locally",
-                    "local://synthetic/agri-v1", 0.5,
-                    "Deterministic mean-reverting simulation with seasonality, weekly cycle, "
-                    "market premia, correlated shocks and injected data-quality defects.")
-    db_insert_obs(df)
-    meta_set("seed", str(seed))
-    meta_set("generated_at", datetime.now().isoformat(timespec="seconds"))
-    add_audit("generate", f"{len(df)} synthetic observations · seed {seed}")
-
-
-def ensure_seed() -> None:
-    n = int(db_df("SELECT COUNT(*) AS n FROM observations").iloc[0]["n"])
-    undo = st.session_state.get("undo", [])
-    if n == 0 and not undo:
-        _seed_db(int(meta_get("seed", str(DEFAULT_SEED))))
-
-
-# ----------------------------------------------------------------------------- synthetic data
-def _ar1(rng: np.random.Generator, n: int, phi: float, sigma: float) -> np.ndarray:
-    e = rng.normal(0, sigma, n)
-    out = np.zeros(n)
-    for i in range(1, n):
-        out[i] = phi * out[i - 1] + e[i]
-    return out
-
-
-def _shocks(rng: np.random.Generator, n: int, k: int, lo: float, hi: float) -> np.ndarray:
-    out = np.zeros(n)
-    for _ in range(k):
-        pos = int(rng.integers(10, n - 25))
-        mag = float(rng.uniform(lo, hi)) * (1 if rng.random() < 0.5 else -1)
-        t = np.arange(n - pos)
-        out[pos:] += mag * np.exp(-t / 18.0)
-    return out
-
-
-def generate_synthetic(seed: int, days: int = HISTORY_DAYS) -> pd.DataFrame:
-    """Deterministic synthetic daily prices with intentional quality defects."""
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=days, freq="D")
-    doy, dow = dates.dayofyear.to_numpy(), dates.dayofweek.to_numpy()
-    rows: list[tuple] = []
-    for crop, cc in CROPS.items():
-        d = np.minimum(np.abs(doy - cc["peak"]), 365 - np.abs(doy - cc["peak"]))
-        season = cc["amp"] * np.exp(-(d ** 2) / (2 * 55.0 ** 2))
-        common = _ar1(rng, days, 0.86, cc["sigma"]) + _shocks(rng, days, 15, 0.14, 0.30)
-        weekly = 1.0 + 0.012 * np.sin(2 * np.pi * dow / 7.0)
-        paths: dict[str, np.ndarray] = {}
-        for m, mc in MARKETS.items():
-            if mc["farmgate"]:
-                continue
-            local = _ar1(rng, days, 0.80, cc["sigma"] * 0.45) + _shocks(rng, days, 8, 0.06, 0.14)
-            paths[m] = np.clip((cc["base"] + season) * mc["mult"] *
-                               (1 + 0.7 * common + 0.3 * local) * weekly, 150, None)
-        paths[FG] = np.clip(paths["Nashik APMC"] * 0.78 - 35 + rng.normal(0, 12, days), 120, None)
-        for m, p in paths.items():
-            mc = MARKETS[m]
-            arr = np.clip(mc["arr"] * (1 - 0.35 * (p / (cc["base"] * mc["mult"]) - 1)) +
-                          rng.normal(0, mc["arr"] * 0.12, days), 2, None)
-            for i in range(days):
-                rows.append((dates[i].strftime("%Y-%m-%d"), m, mc["region"], crop,
-                             float(p[i]), float(arr[i]), "FAQ"))
-    df = pd.DataFrame(rows, columns=["date", "market", "region", "crop", "price", "arrivals", "grade"])
-    n = len(df)
-    df = pd.concat([df, df.iloc[rng.choice(n, int(n * 0.012), replace=False)]], ignore_index=True)
-    df.loc[rng.choice(len(df), int(n * 0.008), replace=False), "price"] = np.nan
-    df.loc[rng.choice(len(df), int(n * 0.004), replace=False), "price"] = -1.0
-    idx = rng.choice(len(df), int(n * 0.006), replace=False)
-    df.loc[idx, "price"] = df.loc[idx, "price"] * rng.uniform(2.6, 3.4, len(idx))
-    df = df.reset_index(drop=True)
-    now = datetime.now().isoformat(timespec="seconds")
-    df["obs_id"] = [f"OBS-{i:06d}" for i in range(len(df))]
-    df["source_id"] = f"SRC-GEN-{seed}"
-    df["kind"] = "SIMULATED"
-    df["flag"] = "ok"
-    df["ingested_at"] = now
-    return df[OBS_COLS]
-
-
-def clean_prices(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Dedupe → drop invalid → cap extreme outliers → interpolate short gaps."""
-    rep: dict[str, int] = {"raw_rows": len(raw)}
-    df = raw.copy()
-    df["price"] = pd.to_numeric(df["price"], errors="coerce")
-    b = len(df)
-    df = df.drop_duplicates(subset=["date", "market", "crop", "price", "grade"])
-    rep["duplicates_removed"] = b - len(df)
-    b = len(df)
-    df = df[df["price"].isna() | (df["price"] > 0)]
-    rep["invalid_removed"] = b - len(df)
-    df = df.sort_values(["market", "crop", "date"]).reset_index(drop=True)
-    g = df.groupby(["market", "crop"])["price"]
-    med = g.transform(lambda s: s.rolling(28, min_periods=7).median())
-    mad = g.transform(lambda s: s.rolling(28, min_periods=7).apply(
-        lambda a: float(np.median(np.abs(a - np.median(a)))), raw=True))
-    thresh = np.maximum(6 * mad, 0.18 * med)
-    mask = (df["price"] - med).abs() > thresh
-    mask &= (df["price"] > 2.2 * med) | (df["price"] < 0.45 * med)
-    mask = mask.fillna(False)
-    rep["outliers_capped"] = int(mask.sum())
-    df.loc[mask, "price"] = np.where(df.loc[mask, "price"] > med[mask],
-                                     2.2 * med[mask], 0.45 * med[mask])
-    df.loc[mask, "flag"] = "outlier_capped"
-    was_na = df["price"].isna()
-    df["price"] = df.groupby(["market", "crop"])["price"].transform(
-        lambda s: s.interpolate(limit=3, limit_direction="both"))
-    filled = was_na & df["price"].notna()
-    rep["gaps_filled"] = int(filled.sum())
-    df.loc[filled, "flag"] = "gap_filled"
-    b = len(df)
-    df = df.dropna(subset=["price"])
-    rep["unfilled_dropped"] = b - len(df)
-    df["arrivals"] = df.groupby(["market", "crop"])["arrivals"].transform(
-        lambda s: s.fillna(s.median()))
-    df["arrivals"] = df["arrivals"].fillna(df["arrivals"].median())
-    rep["clean_rows"] = len(df)
-    return df.reset_index(drop=True), rep
-
-
-@st.cache_data(show_spinner=False)
-def load_all(version: int) -> dict[str, Any]:
-    raw = db_df("SELECT * FROM observations")
-    raw["date"] = pd.to_datetime(raw["date"])
-    sources = db_df("SELECT * FROM sources")
-    clean, report = clean_prices(raw)
-    return {"clean": clean, "report": report, "sources": sources, "raw_rows": len(raw)}
-
-
-@st.cache_data(show_spinner=False)
-def weekly_series(version: int, market: str, crop: str) -> pd.Series:
-    clean = load_all(version)["clean"]
-    d = clean[(clean["market"] == market) & (clean["crop"] == crop)]
-    s = d.set_index("date")["price"].sort_index().resample("W-MON").mean()
-    return s.interpolate(limit=2).dropna()
-
-
-def latest_price(clean: pd.DataFrame, market: str, crop: str, days: int = 7) -> float:
-    d = clean[(clean["market"] == market) & (clean["crop"] == crop)].sort_values("date")
-    if d.empty:
-        return crop_cfg(crop)["base"] * market_cfg(market)["mult"]
-    return float(d["price"].tail(days).mean())
-
-
-def anchors_map(clean: pd.DataFrame) -> dict[tuple[str, str], float]:
-    last = clean.sort_values("date").groupby(["market", "crop"]).tail(1)
-    a = {(r.market, r.crop): float(r.price) for r in last.itertuples()}
-    for m in MARKETS:
-        for c in CROPS:
-            a.setdefault((m, c), crop_cfg(c)["base"] * market_cfg(m)["mult"])
-    return a
-
-
-def data_fingerprint(clean: pd.DataFrame) -> str:
-    h = pd.util.hash_pandas_object(clean[["date", "market", "crop", "price"]], index=False)
-    return hashlib.md5(h.values.tobytes()).hexdigest()[:12]
-
-
-# ----------------------------------------------------------------------------- forecasting
-def ridge_feats(hist: np.ndarray) -> list[float]:
-    lags = [hist[-k] for k in (1, 2, 3, 4, 8, 13, 26, 52)]
-    means = [float(hist[-k:].mean()) for k in (4, 13, 52)]
-    return lags + means + [float(hist[-1] - hist[-13])]
-
-
-def _pred_snaive(y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    return np.array([y[trn - 52 + i] if trn - 52 + i >= 0 else y[trn - 1] for i in range(h)])
-
-
-def _pred_ma(y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    return np.full(h, float(y[max(0, trn - 8):trn].mean()))
-
-
-def _pred_drift(y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    seg = y[max(1, trn - 26):trn]
-    slope = float(np.mean(np.diff(seg))) if len(seg) > 1 else 0.0
-    return y[trn - 1] + slope * np.arange(1, h + 1)
-
-
-def _pred_ridge(y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    if trn < 60:
-        raise ValueError("needs ≥60 weekly points")
-    X = np.array([ridge_feats(y[:t]) for t in range(52, trn)])
-    target = y[52:trn]
-    model = make_pipeline(StandardScaler(), Ridge(alpha=3.0)).fit(X, target)
-    hist = list(y[:trn])
-    out = []
-    for _ in range(h):
-        p = float(model.predict(np.array([ridge_feats(np.array(hist))]))[0])
-        out.append(p)
-        hist.append(p)
-    return np.array(out)
-
-
-def _pred_hw(y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    if not HAS_SM:
-        raise ValueError("statsmodels unavailable")
-    if trn < 104:
-        raise ValueError("needs ≥2 seasonal cycles")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        fit = ExponentialSmoothing(y[:trn], trend="add", damped_trend=True, seasonal="add",
-                                   seasonal_periods=52, initialization_method="estimated").fit()
-        return np.asarray(fit.forecast(h), dtype=float)
-
-
-def make_pred(name: str, y: np.ndarray, trn: int, h: int) -> np.ndarray:
-    fn = {SNAIVE: _pred_snaive, "Moving average (8w)": _pred_ma, "Drift (26w)": _pred_drift,
-          "Ridge lag ML": _pred_ridge, "Holt-Winters (52w)": _pred_hw}[name]
-    return np.asarray(fn(y, trn, h), dtype=float)
-
-
-def metric_row(p: np.ndarray, actual: np.ndarray, base_mae: float | None) -> dict[str, float]:
-    err = p - actual
-    mae = float(np.mean(np.abs(err)))
-    rmse = float(np.sqrt(np.mean(err ** 2)))
-    mape = float(np.mean(np.abs(err) / np.maximum(actual, 1e-9)) * 100)
-    skill = float((1 - mae / base_mae) * 100) if base_mae and base_mae > 0 else float("nan")
-    return dict(MAE=mae, RMSE=rmse, MAPE=mape, Skill=skill)
-
-
-@st.cache_data(show_spinner=False)
-def forecast_pipeline(version: int, market: str, crop: str, chosen: str,
-                      horizon: int, holdout: int, width: int) -> dict[str, Any] | None:
-    """Chronological holdout backtest + residual-calibrated uncertainty intervals."""
-    s = weekly_series(version, market, crop)
-    n = len(s)
-    if n < 20:
-        return None
-    y = s.values.astype(float)
-    h = int(min(holdout, max(4, (n - 12) // 3)))
-    trn = n - h
-    preds: dict[str, np.ndarray] = {}
-    notes: list[str] = []
-    for name in MODEL_NAMES:
-        try:
-            p = make_pred(name, y, trn, h)
-            if p.shape == (h,) and np.isfinite(p).all():
-                preds[name] = np.clip(p, 0.1 * y[trn - 1], 3.0 * y[trn - 1])
-            else:
-                notes.append(f"{name}: skipped (unstable fit)")
-        except Exception as e:
-            notes.append(f"{name}: unavailable — {e}")
-    if not preds:
-        return None
-    actual = y[trn:]
-    base_mae = metric_row(preds[SNAIVE], actual, None)["MAE"] if SNAIVE in preds else None
-    metrics = {k: metric_row(p, actual, base_mae) for k, p in preds.items()}
-    chosen_eff = chosen if chosen in preds else (SNAIVE if SNAIVE in preds else next(iter(preds)))
-    if chosen_eff != chosen:
-        notes.append(f"Selected model unavailable for this series → fell back to {chosen_eff}.")
-    trn2 = trn - h
-    resid = None
-    if trn2 >= 15:
-        try:
-            resid = y[trn2:trn] - make_pred(chosen_eff, y, trn2, h)
-        except Exception:
-            resid = None
-    if resid is None:
-        resid = actual - preds[chosen_eff]
-        notes.append("Intervals calibrated on holdout residuals (coverage may be optimistic).")
-    q = (1 - width / 100) / 2
-    ql, qh = np.quantile(resid, [q, 1 - q])
-    sc = np.sqrt(np.arange(1, h + 1))
-    lo_o, hi_o = preds[chosen_eff] + ql * sc, preds[chosen_eff] + qh * sc
-    coverage = float(np.mean((actual >= lo_o) & (actual <= hi_o)) * 100)
-    try:
-        fut = make_pred(chosen_eff, y, n, horizon)
-    except Exception:
-        fut = _pred_drift(y, n, horizon)
-        notes.append("Future fit failed → drift fallback for the forward path.")
-    fut = np.clip(np.asarray(fut, float), 0.1 * y[-1], 3.0 * y[-1])
-    scf = np.sqrt(np.arange(1, horizon + 1))
-    lo = np.clip(fut + ql * scf, 0.05 * y[-1], None)
-    hi = fut + qh * scf
-    dates_f = pd.date_range(s.index[-1] + pd.Timedelta(days=7), periods=horizon, freq="7D")
-    return dict(series=s, y=y, h=h, trn=trn, preds=preds, metrics=metrics, chosen=chosen_eff,
-                future=fut, lo=lo, hi=hi, coverage=coverage, resid=resid, dates_future=dates_f,
-                notes=notes, actual=actual, lo_o=lo_o, hi_o=hi_o)
-
-
-# ----------------------------------------------------------------------------- scenario engine
-def cost_engine(price: float, qty: float, days: int, km: float,
-                market_sale: bool, a: dict[str, float]) -> dict[str, float]:
-    """Pure net-revenue model. All monetary values in ₹; quantities in quintals."""
-    trips = math.ceil(qty / a["cap"]) if km > 0 else 0
-    transport = trips * (2 * km * a["fuel"] + km * a["toll"]) + (a["labor"] * qty if km > 0 else 0)
-    saleable = qty * (1 - a["shrink"] / 100) ** (days / 7.0)
-    gross = price * saleable
-    comm = gross * a["comm"] / 100 if market_sale else 0.0
-    hand = a["hand"] * saleable if market_sale else 0.0
-    pack = a["pack"] * qty
-    stor = a["rent"] * qty * days
-    fin = gross * a["apr"] / 100 * days / 365
-    net = gross - comm - transport - pack - hand - stor - fin
-    return dict(gross=gross, comm=comm, transport=transport, pack=pack, hand=hand,
-                stor=stor, fin=fin, net=net, saleable=saleable, trips=trips, per_q=net / qty)
-
-
-def eval_spec(spec: dict[str, Any], a: dict[str, float],
-              mult_price: float = 1.0, **over: float) -> dict[str, float]:
-    a2 = dict(a)
-    a2.update(over)
-    days = int(over.get("days", spec["days"]))
-    return cost_engine(spec["price"] * mult_price, a2["qty"], days, spec["km"], spec["sale"], a2)
-
-
-def build_scenarios(data: dict, ctx: dict, a: dict, version: int) -> tuple[list[dict], list[str]]:
-    clean = data["clean"]
-    crop, qty = ctx["crop"], a["qty"]
-    notes: list[str] = []
-    model = st.session_state.get("fc_model", "Holt-Winters (52w)")
-    horizon = int(st.session_state.get("fc_h", 12))
-    holdout = int(st.session_state.get("fc_hold", 12))
-    width = int(str(st.session_state.get("fc_width", "80%")).strip("%"))
-
-    def stored_path(market: str) -> tuple[float, float, float, str]:
-        pipe = forecast_pipeline(version, market, crop, model, horizon, holdout, width)
-        wk = max(1, min(math.ceil(a["days"] / 7), horizon))
-        if pipe is not None:
-            i = wk - 1
-            basis = f"Model wk{wk} × assumption ({pipe['chosen'].split(' (')[0]})"
-            return float(pipe["future"][i]), float(pipe["lo"][i]), float(pipe["hi"][i]), basis
-        last = latest_price(clean, market, crop)
-        notes.append(f"{market}: insufficient history for forecasting — flat carry ±15% used.")
-        return last, last * 0.85, last * 1.15, "Flat carry ±15% (no forecast)"
-
-    def obs_std(market: str) -> float:
-        d = clean[(clean["market"] == market) & (clean["crop"] == crop)].sort_values("date")
-        return float(d["price"].tail(14).std()) if len(d) > 3 else 0.05 * latest_price(clean, market, crop)
-
-    specs: list[dict[str, Any]] = []
-    imm = [("A", "🏡", "Sell at farmgate today", FG, False),
-           ("B", "🏪", "Sell at Nashik APMC today", "Nashik APMC", True),
-           ("C", "🚚", "Transport → Pune today", "Pune Gultekdi", True),
-           ("D", "🚚", "Transport → Mumbai Vashi today", "Mumbai Vashi", True),
-           ("E", "🚛", "Transport → Delhi Azadpur today", "Delhi Azadpur", True)]
-    for tag, icon, name, m, sale in imm:
-        p = a["offer"] if m == FG else latest_price(clean, m, crop)
-        sd = obs_std(m) if m != FG else 0.04 * p
-        specs.append(dict(tag=tag, icon=icon, name=name, market=m, km=market_cfg(m)["km"],
-                          days=0, sale=sale, price=p, lo_price=max(p - sd, 50), hi_price=p + sd,
-                          basis="Observed 7-day avg (simulated)" if m != FG else "Your farmgate offer"))
-    for tag, icon, name, m in [("F", "📦", f"Store {int(a['days'])}d → sell Nashik", "Nashik APMC"),
-                               ("G", "📦", f"Store {int(a['days'])}d → transport {market_cfg(a['target'])['short']}", a["target"])]:
-        p, lp, hp, basis = stored_path(m)
-        specs.append(dict(tag=tag, icon=icon, name=name, market=m, km=market_cfg(m)["km"],
-                          days=int(a["days"]), sale=True, price=p * a["mult"],
-                          lo_price=lp * a["mult"], hi_price=hp * a["mult"],
-                          basis=basis + f" × {a['assum_label']}"))
-    rows = []
-    for sp in specs:
-        base = eval_spec(sp, a)
-        lo = cost_engine(sp["lo_price"], qty, sp["days"], sp["km"], sp["sale"], a)
-        hi = cost_engine(sp["hi_price"], qty, sp["days"], sp["km"], sp["sale"], a)
-        rows.append(dict(spec=sp, base=base, lo_net=min(lo["net"], hi["net"]),
-                         hi_net=max(lo["net"], hi["net"])))
-    best_imm = max((r for r in rows if r["spec"]["days"] == 0), key=lambda r: r["base"]["net"])
-    for r in rows:
-        r["delta"] = r["base"]["net"] - rows[0]["base"]["net"]
-        sp, b = r["spec"], r["base"]
-        if sp["days"] > 0:
-            c = a["comm"] / 100 if sp["sale"] else 0.0
-            k0 = b["transport"] + b["pack"] + b["hand"] + b["stor"] + b["fin"]
-            r["breakeven"] = (best_imm["base"]["net"] + k0) / max(b["saleable"] * (1 - c), 1e-9)
-            r["be_ref"] = best_imm["spec"]["name"]
-        else:
-            r["breakeven"] = None
-    return rows, notes
-
-
-def sensitivity(best: dict, a: dict) -> list[tuple[str, float, float]]:
-    sp = best["spec"]
-    base_net = best["base"]["net"]
-    factors: list[tuple[str, dict, dict]] = [
-        ("Price ±10%", dict(mult_price=0.9), dict(mult_price=1.1)),
-        ("Fuel/wear rate ±20%", dict(fuel=a["fuel"] * 0.8), dict(fuel=a["fuel"] * 1.2)),
-        ("Commission ±2pp", dict(comm=max(a["comm"] - 2, 0)), dict(comm=a["comm"] + 2)),
-    ]
-    if sp["days"] > 0:
-        factors.append(("Storage days ±7", dict(days=max(sp["days"] - 7, 0)), dict(days=sp["days"] + 7)))
-        factors.append(("Shrinkage ×0.5 / ×1.5", dict(shrink=a["shrink"] * 0.5), dict(shrink=a["shrink"] * 1.5)))
-    else:
-        factors.append(("Packaging ±30%", dict(pack=a["pack"] * 0.7), dict(pack=a["pack"] * 1.3)))
-        factors.append(("Loading labour ±30%", dict(labor=a["labor"] * 0.7), dict(labor=a["labor"] * 1.3)))
-    out = []
-    for label, low, high in factors:
-        out.append((label, eval_spec(sp, a, **low)["net"] - base_net,
-                    eval_spec(sp, a, **high)["net"] - base_net))
-    return out
-
-
-# ----------------------------------------------------------------------------- live simulation
-def sim_step(p: float, anchor: float, eps: float, sigma: float, vol: float,
-             drift: float, mr: float, shock: float) -> tuple[float, float]:
-    r = drift + sigma * vol * eps + mr * (anchor / p - 1.0) + shock
-    return float(np.clip(p * (1 + r), 0.35 * anchor, 2.8 * anchor)), r
-
-
-def advance_sim(s: dict, n: int) -> None:
-    for _ in range(n):
-        s["tick"] += 1
-        tick = s["tick"]
-        for mkt, mag in s["queue"]:
-            for pair in s["pairs"]:
-                if pair[0] == mkt:
-                    s["shocks"][pair] = s["shocks"].get(pair, 0.0) + mag
-            s["events"].append(dict(tick=tick, t=_now(), crop="*", tone="shock",
-                                    msg=f"⚡ Shock {mag:+.0%} injected → {market_cfg(mkt)['short']} (all crops)"))
-        s["queue"].clear()
-        rng = np.random.default_rng(s["seed"] * 1_000_003 + tick)
-        eps = rng.normal(0, 1, len(s["pairs"]))
-        for i, pair in enumerate(s["pairs"]):
-            m, c = pair
-            p = s["prices"][pair]
-            shock = s["shocks"].get(pair, 0.0)
-            new_p, r = sim_step(p, s["anchors"][pair], float(eps[i]), crop_cfg(c)["tick"],
-                                s["vol"], s["drift"] / 100, 0.03, shock)
-            if shock:
-                s["shocks"][pair] = shock * 0.86
-                if abs(s["shocks"][pair]) < 0.0005:
-                    s["shocks"].pop(pair, None)
-            s["prices"][pair] = new_p
-            s["hist"][pair].append(new_p)
-            s["records"].append((tick, m, c, round(new_p, 2)))
-            if abs(r) > 0.05:
-                s["events"].append(dict(tick=tick, t=_now(), crop=c,
-                                        tone="up" if r > 0 else "down",
-                                        msg=f"{'▲' if r > 0 else '▼'} {market_cfg(m)['short']} {c} moved {r:+.1%} in one tick"))
-            if tick > 34:
-                if new_p > s["hi"][pair]:
-                    s["hi"][pair] = new_p
-                    s["events"].append(dict(tick=tick, t=_now(), crop=c, tone="shock",
-                                            msg=f"🏔 {market_cfg(m)['short']} {c} new session high {fmt_inr(new_p)}"))
-                if new_p < s["lo"][pair]:
-                    s["lo"][pair] = new_p
-                    s["events"].append(dict(tick=tick, t=_now(), crop=c, tone="down",
-                                            msg=f"🕳 {market_cfg(m)['short']} {c} new session low {fmt_inr(new_p)}"))
-        if len(s["records"]) > 16000:
-            del s["records"][:2000]
-
-
-def build_sim(seed: int) -> dict[str, Any]:
-    data = load_all(st.session_state.data_version)
-    anchors = anchors_map(data["clean"])
-    pairs = sorted(anchors)
-    s: dict[str, Any] = dict(seed=seed, tick=0, t0=time.time(), last=time.time(),
-                             running=True, interval=2.0, vol=1.0, drift=0.0,
-                             anchors=anchors, prices=dict(anchors), pairs=pairs,
-                             hist={p: deque([anchors[p]] * 6, maxlen=180) for p in pairs},
-                             hi=dict(anchors), lo=dict(anchors), shocks={}, queue=[],
-                             events=deque(maxlen=80), records=[], committed=0)
-    advance_sim(s, 30)
-    s["events"].append(dict(tick=s["tick"], t=_now(), crop="*", tone="info",
-                            msg=f"Session started · seed {seed} · pre-warmed 30 ticks"))
-    return s
-
-
-def session_records_df(s: dict) -> pd.DataFrame:
-    df = pd.DataFrame(s["records"], columns=["tick", "market", "crop", "price_inr_quintal"])
-    if len(df):
-        df["sim_time"] = [datetime.fromtimestamp(s["t0"] + t * s["interval"]).isoformat(timespec="seconds")
-                          for t in df["tick"]]
-        df["kind"] = "LIVE-SIM (session)"
-    return df
-
-
-def commit_sim(s: dict) -> int:
-    new = [r for r in s["records"] if r[0] > s["committed"]]
-    if not new:
-        return 0
-    today = pd.Timestamp.today().normalize().strftime("%Y-%m-%d")
-    now = datetime.now().isoformat(timespec="seconds")
-    sid = f"SRC-LIVE-{int(s['t0'])}"
-    register_source(sid, f"Live simulation session (seed {s['seed']})", "live-simulation",
-                    "Synthetic data — CC0-style, generated locally", "local://live-session", 0.55,
-                    "Interactive mean-reverting session stream; committed by user action.")
-    rows = [dict(obs_id=f"LIV-{int(s['t0'])}-{t}-{i}", date=today, market=m,
-                 region=market_cfg(m)["region"], crop=c, price=p, arrivals=None, grade="FAQ",
-                 source_id=sid, kind="LIVE-SIM", flag="live", ingested_at=now)
-            for i, (t, m, c, p) in enumerate(new)]
-    db_insert_obs(pd.DataFrame(rows)[OBS_COLS])
-    add_audit("commit-live", f"{len(rows)} live-session observations → ledger")
-    s["committed"] = s["tick"]
-    return len(rows)
-
-
-# ----------------------------------------------------------------------------- self checks
-def run_self_checks(version: int, report: dict) -> list[tuple[str, bool]]:
-    checks: list[tuple[str, bool]] = []
-
-    def chk(name: str, fn: Callable[[], bool]) -> None:
-        try:
-            checks.append((name, bool(fn())))
-        except Exception:
-            checks.append((name, False))
-
-    a = dict(qty=90, cap=90, fuel=42, toll=1.6, labor=14, pack=22, comm=5, hand=18,
-             days=21, rent=1.4, shrink=6.0, apr=12)
-    chk("Indian ₹ grouping", lambda: fmt_inr(123456) == "₹1,23,456")
-    chk("negative ₹ sign", lambda: fmt_inr(-98765).startswith("−₹"))
-    chk("duplicates detected in cleaning", lambda: report["duplicates_removed"] > 0)
-    chk("cleaned prices strictly positive", lambda: report["clean_rows"] > 0)
-    chk("weekly history ≥ 100 points", lambda: len(weekly_series(version, "Nashik APMC", "Tomato")) >= 100)
-    chk("ridge feature vector length = 12", lambda: len(ridge_feats(np.arange(60.0))) == 12)
-    chk("seasonal-naïve output length", lambda: len(_pred_snaive(np.arange(120.0), 108, 12)) == 12)
-    chk("net revenue monotone in price",
-        lambda: cost_engine(1600, 90, 0, 168, True, a)["net"] > cost_engine(1500, 90, 0, 168, True, a)["net"])
-    chk("shrinkage reduces saleable qty", lambda: cost_engine(1500, 90, 21, 0, True, a)["saleable"] < 90)
-    chk("truck trips round up", lambda: cost_engine(1500, 95, 0, 168, True, a)["trips"] == 2)
-    chk("sim step deterministic", lambda: sim_step(1500, 1500, 0.7, 0.01, 1, 0, 0.03, 0) ==
-        sim_step(1500, 1500, 0.7, 0.01, 1, 0, 0.03, 0))
-    chk("sparkline SVG renders", lambda: "polyline" in spark_svg([1, 3, 2, 4], PAL["leaf"]))
-    return checks
-
-
-# ----------------------------------------------------------------------------- CSS
+from plotly.subplots import make_subplots
+from scipy.optimize import linprog
+
+st.set_page_config(page_title="Acequia · Water Allocation Intelligence",
+                   page_icon="💧", layout="wide", initial_sidebar_state="expanded")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Palette & static domain model
+# ─────────────────────────────────────────────────────────────────────────────
+INK, MUTED = "#e9f5ec", "#9db8a6"
+WATER, WATER2, CROP, SOIL, DANGER, AGENT, OK = (
+    "#22d3ee", "#38bdf8", "#a3e635", "#f59e0b", "#ef4444", "#c084fc", "#34d399")
+START_DATE = date(2026, 6, 1)
+TICK = 0.85  # seconds per live tick
+
+STRATS = [
+    {"name": "LP Optimizer",       "color": WATER,   "desc": "Benefit-maximizing linear program (HiGHS) under supply, conveyance & tree-survival constraints."},
+    {"name": "Economic Greedy",    "color": CROP,    "desc": "Fills fields in descending order of marginal $ per m³ until supply runs out."},
+    {"name": "Proportional Share", "color": "#fbbf24", "desc": "Everyone rations by the same fraction of demand; leftover water reused least-served-first."},
+    {"name": "Seniority Priority", "color": AGENT,   "desc": "Historic water-rights order (1962 decree): senior parcels fill first, juniors absorb the deficit."},
+]
+STRAT_NAMES = [s["name"] for s in STRATS]
+STRAT_COLOR = {s["name"]: s["color"] for s in STRATS}
+
+SOILS = {"Sandy loam": (0.22, 0.10), "Loam": (0.30, 0.14),
+         "Clay loam": (0.36, 0.20), "Silt loam": (0.32, 0.16)}
+METHOD_EFF = {"Drip": 0.92, "Sprinkler": 0.78, "Furrow": 0.62}
+
+CROPS_DEFAULT = pd.DataFrame([
+    ("Citrus",   0.70, 0.50, 0.80, 12500, 1.4, True),
+    ("Alfalfa",  1.10, 0.55, 1.10,  2600, 1.6, False),
+    ("Maize",    1.15, 0.50, 1.25,  3400, 1.0, False),
+    ("Grapes",   0.85, 0.45, 0.85, 14000, 1.5, True),
+    ("Tomato",   1.10, 0.40, 1.05,  9500, 0.8, False),
+    ("Wheat",    0.90, 0.55, 1.00,  1900, 1.2, False),
+    ("Lettuce",  0.95, 0.30, 0.90, 11000, 0.5, False),
+    ("Cotton",   1.05, 0.60, 0.85,  3100, 1.1, False),
+    ("Onion",    1.00, 0.30, 1.10,  8200, 0.6, False),
+    ("Sorghum",  0.85, 0.55, 0.90,  1500, 1.0, False),
+    ("Pasture",  0.95, 0.60, 0.80,  1200, 0.8, False),
+], columns=["Crop", "Kc", "MAD", "Ky", "Value ($/ha)", "Root (m)", "Tree floor"])
+
+# zone: 0=North Ridge (canal)  1=Valley Floor (river)  2=East Mesa (wells)
+FIELDS = [
+    dict(code="F01", name="North Terrace", crop="Citrus",  area=38, soil="Loam",       zone=0, method="Drip",      sen=1,
+         poly=[(3.5, 6.7), (5.4, 6.7), (5.4, 8.7), (3.5, 8.8)]),
+    dict(code="F02", name="Ridge Block A", crop="Alfalfa", area=52, soil="Clay loam",  zone=0, method="Sprinkler", sen=4,
+         poly=[(5.6, 6.7), (7.7, 6.7), (7.7, 8.8), (5.6, 8.7)]),
+    dict(code="F03", name="Ridge Block B", crop="Maize",   area=44, soil="Loam",       zone=0, method="Sprinkler", sen=6,
+         poly=[(7.9, 6.7), (9.8, 6.7), (9.8, 8.7), (7.9, 8.8)]),
+    dict(code="F04", name="Sun Mesa",      crop="Grapes",  area=29, soil="Sandy loam", zone=0, method="Drip",      sen=2,
+         poly=[(10.0, 6.7), (11.7, 6.7), (11.7, 8.6), (10.0, 8.7)]),
+    dict(code="F05", name="River Bend",    crop="Tomato",  area=33, soil="Silt loam",  zone=1, method="Drip",      sen=3,
+         poly=[(0.7, 4.0), (2.6, 4.0), (2.6, 5.9), (0.7, 5.9)]),
+    dict(code="F06", name="Mid Valley",    crop="Maize",   area=61, soil="Clay loam",  zone=1, method="Furrow",    sen=8,
+         poly=[(2.8, 3.9), (5.0, 3.9), (5.0, 5.9), (2.8, 5.9)]),
+    dict(code="F07", name="South Flat",    crop="Wheat",   area=57, soil="Loam",       zone=1, method="Sprinkler", sen=10,
+         poly=[(0.7, 2.2), (2.9, 2.2), (2.9, 3.8), (0.7, 3.8)]),
+    dict(code="F08", name="Delta Plot",    crop="Lettuce", area=22, soil="Silt loam",  zone=1, method="Drip",      sen=5,
+         poly=[(3.1, 2.2), (4.6, 2.2), (4.6, 3.7), (3.1, 3.7)]),
+    dict(code="F09", name="Old Channel",   crop="Cotton",  area=48, soil="Sandy loam", zone=1, method="Furrow",    sen=9,
+         poly=[(5.2, 3.6), (7.4, 3.6), (7.4, 5.8), (5.2, 5.8)]),
+    dict(code="F10", name="East Mesa A",   crop="Onion",   area=26, soil="Sandy loam", zone=2, method="Drip",      sen=7,
+         poly=[(8.0, 4.6), (9.6, 4.6), (9.6, 6.2), (8.0, 6.2)]),
+    dict(code="F11", name="East Mesa B",   crop="Sorghum", area=45, soil="Sandy loam", zone=2, method="Sprinkler", sen=11,
+         poly=[(9.8, 4.4), (11.7, 4.4), (11.7, 6.2), (9.8, 6.2)]),
+    dict(code="F12", name="Dry Bench",     crop="Pasture", area=40, soil="Loam",       zone=2, method="Furrow",    sen=12,
+         poly=[(8.2, 1.6), (11.6, 1.6), (11.6, 4.2), (8.2, 4.2)]),
+]
+NF = len(FIELDS)
+ZONES = [
+    dict(name="North Ridge", cap=11000, window="02:00–04:00"),
+    dict(name="Valley Floor", cap=13500, window="03:30–05:30"),
+    dict(name="East Mesa", cap=8200, window="04:30–06:00"),
+]
+SOURCES = [
+    dict(name="Mirador Reservoir", short="Reservoir", icon="🏞️", cost=0.12, color=WATER2, zones=(0, 1)),
+    dict(name="Verde River Intake", short="River", icon="🌊", cost=0.10, color=WATER, zones=(1,)),
+    dict(name="Well A", short="Well A", icon="⛲", cost=0.16, color="#2dd4bf", zones=(2,)),
+    dict(name="Well B", short="Well B", icon="⛲", cost=0.18, color=AGENT, zones=(2,)),
+    dict(name="Recycled Water", short="Recycled", icon="♻️", cost=0.06, color=CROP, zones=(0, 1)),
+]
+NS, NZ = len(SOURCES), len(ZONES)
+COST = np.array([s["cost"] for s in SOURCES])
+ZONE_SRC = [[s for s in range(NS) if z in SOURCES[s]["zones"]] for z in range(NZ)]
+ZONE_SRC = [sorted(ss_, key=lambda s: COST[s]) for ss_ in ZONE_SRC]
+ZF = np.array([f["zone"] for f in FIELDS])
+AREA = np.array([f["area"] for f in FIELDS], float)
+EFF = np.array([METHOD_EFF[f["method"]] for f in FIELDS])
+SEN = np.array([f["sen"] for f in FIELDS])
+RES_CAP, RES_DEAD, RES_START, RES_RELEASE = 520_000.0, 60_000.0, 420_000.0, 14_000.0
+INFLOW_BASE, RIVER_BASE, ENV_FLOW = 9_800.0, 9_500.0, 1_500.0
+WELL_A, WELL_B, RECYC, EVAP = 5_200.0, 4_400.0, 1_600.0, 800.0
+RECOVERY_DAYS, MAX_DEPTH = 6.0, 14.0
+BASE_ZCAP = np.array([z["cap"] for z in ZONES], float)
+PRESETS = {"Normal season": (1.00, 0.0), "Moderate drought": (0.68, 10.0),
+           "Severe drought": (0.40, 22.0), "Custom": None}
+SCENE_FILES = ("farm_scene.jpg", "farm_scene.jpeg", "farm_scene.png",
+               "assets/farm_scene.jpg", "smart_irrigation.jpg", "acequia_field.jpg")
+
+
+@dataclass
+class Config:
+    scenario: str
+    supply: float
+    heat: float
+    canal: float
+    well_fail: bool
+    fail_day: int
+    urgency: float
+    horizon: int
+    seed: int
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Styling
+# ─────────────────────────────────────────────────────────────────────────────
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
-:root { --bg:#0c1210; --surf:#121b16; --border:#26382e; --ink:#eef3ea; --mut:#9db3a4;
-        --leaf:#4ade80; --lime:#a3e635; --amber:#fbbf24; --sky:#38bdf8; --rose:#fb7185; }
-html, body, [class*="css"] { font-family:'Inter',system-ui,sans-serif; }
-[data-testid="stAppViewContainer"] {
-  background:
-    radial-gradient(1100px 750px at 88% -12%, rgba(163,230,53,.075), transparent 60%),
-    radial-gradient(950px 700px at -12% 112%, rgba(251,191,36,.06), transparent 55%),
-    var(--bg);
-}
-[data-testid="stAppViewContainer"]::before {
-  content:""; position:fixed; inset:0; z-index:0; pointer-events:none; opacity:.045;
-  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
-}
-[data-testid="stAppViewContainer"]::after {
-  content:""; position:fixed; inset:-20%; z-index:0; pointer-events:none;
-  background:radial-gradient(600px 420px at 30% 20%, rgba(74,222,128,.05), transparent 60%),
-             radial-gradient(700px 500px at 75% 80%, rgba(56,189,248,.04), transparent 60%);
-  animation:aurora 42s ease-in-out infinite alternate;
-}
-@keyframes aurora { from { transform:translate(-2%,-1%) } to { transform:translate(2%,2%) } }
-.main .block-container { position:relative; z-index:1; padding-top:1.2rem; max-width:1460px; }
-[data-testid="stHeader"] { background:transparent; }
-[data-testid="stDecoration"], [data-testid="stToolbar"], #MainMenu, footer { display:none; }
-[data-testid="stSidebar"] { background:linear-gradient(180deg,#101915,#0d1411); border-right:1px solid #223028; }
-[data-testid="stSidebar"] * { scrollbar-color:#3c5a45 #0f1713; }
-::-webkit-scrollbar { width:10px; height:10px; }
-::-webkit-scrollbar-track { background:#0f1713; border-radius:8px; }
-::-webkit-scrollbar-thumb { background:linear-gradient(180deg,#2f4436,#3c5a45); border-radius:8px; border:2px solid #0f1713; }
-::-webkit-scrollbar-thumb:hover { background:#a3e635; }
-* { scrollbar-width:thin; scrollbar-color:#3c5a45 #0f1713; }
-
-.ap-hero { padding:26px 28px; border-radius:20px; border:1px solid #2c4033; position:relative;
-  overflow:hidden; animation:rise .55s ease both;
-  background:linear-gradient(120deg,#0f2318 0%,#14301f 42%,#1d2b16 68%,#33290f 100%); }
-.ap-hero::before { content:""; position:absolute; inset:0;
-  background:radial-gradient(520px 240px at 92% 0%, rgba(251,191,36,.16), transparent 60%); pointer-events:none; }
-.ap-hero-flex { display:flex; justify-content:space-between; gap:18px; align-items:flex-end; flex-wrap:wrap; position:relative; }
-.ap-eyebrow { font-family:'JetBrains Mono',monospace; font-size:11px; letter-spacing:.22em;
-  text-transform:uppercase; color:var(--lime); margin-bottom:8px; }
-.ap-hero h1 { font-family:'Fraunces',Georgia,serif; font-size:42px; line-height:1.02; margin:0;
-  color:var(--ink); font-weight:700; letter-spacing:-.01em; }
-.ap-hero h1 em { font-style:normal; color:var(--amber); }
-.ap-tag { color:#c4d4bd; font-size:14px; margin-top:8px; max-width:640px; }
-.ap-chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
-.ap-chip { border:1px solid #33493b; background:#0f1a14; border-radius:999px; padding:4px 12px;
-  font-size:12px; color:#cfe0c8; font-weight:500; }
-.ap-hero-spark { text-align:right; }
-.ap-hero-spark small { color:var(--mut); font-size:11px; font-family:'JetBrains Mono',monospace; }
-.ap-live { display:inline-flex; align-items:center; gap:8px; font-family:'JetBrains Mono',monospace;
-  font-size:12px; color:var(--leaf); border:1px solid #2f4436; background:#0f1a14;
-  padding:5px 12px; border-radius:999px; margin-bottom:10px; }
-.dot { width:9px; height:9px; border-radius:50%; background:var(--leaf);
-  box-shadow:0 0 0 0 rgba(74,222,128,.55); animation:pulse 1.6s infinite; }
-.dot.paused { background:var(--amber); animation:none; }
-@keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(74,222,128,.5)} 70%{box-shadow:0 0 0 9px rgba(74,222,128,0)} 100%{box-shadow:0 0 0 0 rgba(74,222,128,0)} }
-@keyframes rise { from { opacity:0; transform:translateY(12px) } to { opacity:1; transform:none } }
-
-.ap-note { border:1px dashed #4a5b34; background:rgba(163,230,53,.05); color:#c9d6b8;
-  border-radius:12px; padding:10px 14px; font-size:12.5px; margin:12px 0; animation:rise .6s ease both; }
-.ap-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(185px,1fr)); gap:12px; margin:10px 0 4px; }
-.ap-card { background:linear-gradient(160deg,#141f19,#101915); border:1px solid var(--border);
-  border-radius:16px; padding:14px 16px; position:relative; overflow:hidden; animation:rise .5s ease both; }
-.ap-card::after { content:""; position:absolute; inset:0; pointer-events:none;
-  background:radial-gradient(380px 110px at 18% -18%, rgba(163,230,53,.08), transparent); }
-.ap-k-label { font-size:11px; letter-spacing:.14em; text-transform:uppercase; color:var(--mut); font-weight:600; }
-.ap-k-value { font-family:'Fraunces',Georgia,serif; font-size:27px; font-weight:700; margin:4px 0 2px; }
-.ap-k-sub { font-size:12px; color:var(--mut); }
-.ap-tick-price { font-family:'JetBrains Mono',monospace; font-size:23px; font-weight:600; margin:4px 0; }
-.ap-delta { font-family:'JetBrains Mono',monospace; font-size:12px; padding:2px 8px; border-radius:6px; font-weight:600; }
-.ap-delta.up { color:#0c1210; background:var(--leaf); }
-.ap-delta.down { color:#0c1210; background:var(--rose); }
-.ap-delta.flat { color:var(--mut); background:#1c2a22; }
-.ap-shocked { box-shadow:0 0 0 1px var(--amber), 0 0 18px rgba(251,191,36,.18); }
-.ap-sec { display:flex; align-items:center; gap:10px; margin:20px 0 10px; }
-.ap-sec .bar { width:26px; height:3px; border-radius:2px; background:linear-gradient(90deg,var(--lime),var(--amber)); }
-.ap-sec h3 { font-family:'Fraunces',Georgia,serif; font-size:20px; margin:0; color:var(--ink); font-weight:700; }
-.ap-status { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
-.ap-mini { font-family:'JetBrains Mono',monospace; font-size:11.5px; color:#cfe0c8;
-  border:1px solid #2b3f33; background:#101a14; border-radius:8px; padding:4px 10px; }
-.ap-ev { display:flex; gap:10px; align-items:baseline; padding:7px 11px; border-left:3px solid var(--sky);
-  background:#121b16; border-radius:8px; margin-bottom:6px; font-size:12.5px; color:#dbe7d5; animation:rise .3s ease both; }
-.ap-ev.up { border-color:var(--leaf); } .ap-ev.down { border-color:var(--rose); }
-.ap-ev.shock { border-color:var(--amber); } .ap-ev.info { border-color:var(--sky); }
-.ap-ev time { font-family:'JetBrains Mono',monospace; color:var(--mut); font-size:11px; white-space:nowrap; }
-.ap-best { border:1px solid transparent; border-radius:18px; padding:20px 22px; position:relative;
-  background:linear-gradient(#131f18,#101915) padding-box,
-             linear-gradient(120deg,var(--lime),var(--amber)) border-box; animation:rise .5s ease both; }
-.ap-best h2 { font-family:'Fraunces',Georgia,serif; margin:2px 0 6px; font-size:26px; color:var(--ink); }
-.ap-best .big { font-family:'Fraunces',Georgia,serif; font-size:38px; font-weight:700; color:var(--lime); }
-.ap-best ul { margin:10px 0 0 18px; color:#c4d4bd; font-size:12.5px; }
-.ap-story { border:1px solid #2b3f33; border-radius:16px; padding:16px 18px; background:#121b16; animation:rise .6s ease both; }
-.ap-story b { color:var(--amber); }
-
-.stTabs [data-baseweb="tab-list"] { position:sticky; top:3.1rem; z-index:40; gap:4px;
-  background:rgba(12,18,16,.93); backdrop-filter:blur(10px); border:1px solid var(--border);
-  border-radius:14px; padding:6px; overflow-x:auto; }
-.stTabs [data-baseweb="tab"] { background:transparent; border-radius:9px; color:var(--mut);
-  font-weight:600; padding:8px 14px; white-space:nowrap; }
-.stTabs [data-baseweb="tab"]:hover { color:var(--lime); }
-.stTabs [aria-selected="true"] { background:linear-gradient(135deg,#22331f,#1c2b22) !important;
-  color:var(--lime) !important; box-shadow:inset 0 0 0 1px #35502f; }
-[data-baseweb="tab-highlight"], [data-baseweb="tab-border"] { display:none; }
-
-.stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
-  border-radius:10px; border:1px solid #2f4436; background:#16211b; color:var(--ink);
-  font-weight:600; transition:all .16s ease; }
-.stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {
-  border-color:var(--lime); color:var(--lime); transform:translateY(-1px); }
-.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
-  background:linear-gradient(135deg,var(--lime),var(--leaf)); color:#0c1210 !important; border:none; }
-.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {
-  filter:brightness(1.08); color:#0c1210 !important; }
-.stButton > button:focus-visible, .stDownloadButton > button:focus-visible { outline:2px solid var(--lime); outline-offset:2px; }
-.stDownloadButton > button { border-color:#5a4a1c; color:var(--amber); }
-.stDownloadButton > button:hover { border-color:var(--amber); color:var(--amber); }
-
-[data-baseweb="select"] > div, [data-baseweb="input"], [data-baseweb="base-input"] {
-  border-radius:10px !important; background:#121b16 !important; border-color:#2b3f33 !important; }
-[data-baseweb="select"] > div:focus-within, [data-baseweb="input"]:focus-within { border-color:var(--lime) !important; }
-[role="slider"] { box-shadow:0 0 0 4px rgba(163,230,53,.14); }
-[data-testid="stExpander"] details { background:#121b16; border:1px solid var(--border); border-radius:14px; }
-[data-testid="stExpander"] summary { font-weight:600; color:#cfe0c8; }
-[data-testid="stExpander"] summary:hover { color:var(--lime); }
-[data-testid="stForm"] { background:#121b16; border:1px solid var(--border); border-radius:16px; }
-[data-testid="stAlert"] { border-radius:12px; }
-[data-testid="stDataFrame"] { border:1px solid var(--border); border-radius:12px; overflow:hidden; }
-[data-testid="stFileUploaderDropzone"] { border:1px dashed #3c5a45; border-radius:14px; background:#121b16; }
-[data-testid="stFileUploaderDropzone"]:hover { border-color:var(--lime); }
-hr { border-color:#223028; }
-.stCaption, [data-testid="stCaptionContainer"] { color:var(--mut) !important; }
-
-@media (max-width:768px) {
-  .ap-hero h1 { font-size:30px; }
-  .ap-grid { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
-  .ap-best .big { font-size:30px; }
-  [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
-  [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
-  [data-testid="stHorizontalBlock"] > [data-testid="column"] { min-width:100% !important; flex:1 1 100% !important; }
-  .stTabs [data-baseweb="tab-list"] { top:2.9rem; }
-}
-@media (prefers-reduced-motion:reduce) {
-  *, *::before, *::after { animation:none !important; transition:none !important; }
-}
+:root{--bg:#0b120e;--surface:#13221a;--surface2:#182b21;--line:#24402f;
+--ink:#e9f5ec;--muted:#9db8a6;--water:#22d3ee;--crop:#a3e635;--soil:#f59e0b;
+--danger:#ef4444;--agent:#c084fc;--ok:#34d399;}
+html,body,[class*="st-"]{font-family:"Segoe UI",system-ui,-apple-system,sans-serif;}
+.stApp{background:
+ radial-gradient(1100px 600px at 8% -5%, rgba(34,211,238,.10), transparent 60%),
+ radial-gradient(900px 550px at 95% 10%, rgba(163,230,53,.07), transparent 60%),
+ radial-gradient(1000px 700px at 50% 110%, rgba(245,158,11,.06), transparent 60%),
+ linear-gradient(165deg,#0b120e 0%,#0d1712 45%,#0b1410 100%);
+ background-attachment:fixed;color:var(--ink);}
+[data-testid="stHeader"]{background:transparent;}
+[data-testid="stToolbar"]{display:none;}
+#MainMenu,footer{visibility:hidden;}
+.block-container{padding-top:1.0rem;padding-bottom:3rem;max-width:1560px;}
+::-webkit-scrollbar{width:10px;height:10px;}
+::-webkit-scrollbar-track{background:#0f1a14;border-radius:8px;}
+::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#155e63,#134e4a);border-radius:8px;border:2px solid #0f1a14;}
+::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#22d3ee,#a3e635);}
+*{scrollbar-width:thin;scrollbar-color:#155e63 #0f1a14;}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#0e1a13,#0c1510);
+ border-right:1px solid var(--line);min-width:335px;}
+[data-testid="stSidebar"] h1,[data-testid="stSidebar"] h2,[data-testid="stSidebar"] h3{color:var(--ink);}
+[data-testid="stSidebar"] label p{color:var(--muted);font-size:.86rem;}
+[data-testid="stSidebar"] hr{border-color:var(--line);}
+.brandbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+ padding:14px 20px;border:1px solid var(--line);border-radius:18px;
+ background:linear-gradient(120deg,rgba(24,43,33,.92),rgba(14,26,19,.94));
+ box-shadow:0 18px 50px rgba(0,0,0,.45), inset 0 1px 0 rgba(233,245,236,.05);margin-bottom:10px;}
+.wordmark{font-size:1.55rem;font-weight:800;letter-spacing:.22em;
+ background:linear-gradient(90deg,#22d3ee,#a3e635 60%,#f59e0b);
+ -webkit-background-clip:text;background-clip:text;color:transparent;}
+.brand-sub{color:var(--muted);font-size:.72rem;letter-spacing:.28em;text-transform:uppercase;}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;
+ border:1px solid var(--line);background:rgba(19,34,26,.85);color:var(--ink);
+ font-size:.78rem;font-weight:600;white-space:nowrap;}
+.chip.dim{color:var(--muted);font-weight:500;}
+.live-dot{width:9px;height:9px;border-radius:50%;background:#ef4444;display:inline-block;
+ animation:pulse .8s ease-in-out infinite;}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55);}50%{box-shadow:0 0 0 6px rgba(239,68,68,0);}}
+.ribbon{display:flex;gap:10px;flex-wrap:wrap;margin:2px 0 10px 0;}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:12px 0;}
+.kpi-card{border:1px solid var(--line);border-radius:16px;padding:12px 14px;
+ background:linear-gradient(160deg,rgba(24,43,33,.9),rgba(15,26,20,.94));
+ border-top:2px solid var(--accent,#22d3ee);
+ box-shadow:0 10px 28px rgba(0,0,0,.35);animation:fadeUp .55s both;}
+.kpi-card:nth-child(2){animation-delay:.05s}.kpi-card:nth-child(3){animation-delay:.1s}
+.kpi-card:nth-child(4){animation-delay:.15s}.kpi-card:nth-child(5){animation-delay:.2s}
+.kpi-card:nth-child(6){animation-delay:.25s}
+@keyframes fadeUp{from{opacity:0;transform:translateY(10px);}to{opacity:1;transform:none;}}
+.kpi-top{display:flex;justify-content:space-between;align-items:center;}
+.kpi-label{color:var(--muted);font-size:.68rem;letter-spacing:.16em;font-weight:700;}
+.kpi-delta{font-size:.7rem;font-weight:700;}
+.kpi-value{font-size:1.65rem;font-weight:800;font-variant-numeric:tabular-nums;margin:2px 0;}
+.kpi-unit{font-size:.85rem;color:var(--muted);font-weight:600;margin-left:3px;}
+.kpi-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;}
+.kpi-cap{color:var(--muted);font-size:.68rem;}
+.section-head{margin:14px 0 6px 0;animation:fadeUp .4s both;}
+.section-title{font-size:1.25rem;font-weight:800;letter-spacing:.02em;}
+.section-sub{color:var(--muted);font-size:.85rem;margin-top:2px;}
+.panel{border:1px solid var(--line);border-radius:16px;padding:14px 16px;
+ background:linear-gradient(160deg,rgba(24,43,33,.85),rgba(15,26,20,.92));margin-bottom:12px;}
+.meter{margin:8px 0;}
+.meter-head{display:flex;justify-content:space-between;font-size:.78rem;color:var(--ink);}
+.meter-val{color:var(--muted);font-variant-numeric:tabular-nums;}
+.meter-track{height:7px;border-radius:6px;background:rgba(233,245,236,.08);margin-top:4px;overflow:hidden;}
+.meter-fill{height:100%;border-radius:6px;transition:width .5s ease;}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.68rem;font-weight:700;letter-spacing:.05em;}
+.feed-card{border:1px solid var(--line);border-left:4px solid var(--sev,#22d3ee);border-radius:12px;
+ padding:10px 14px;margin-bottom:8px;background:rgba(19,34,26,.8);animation:fadeUp .35s both;}
+.feed-title{font-weight:700;font-size:.9rem;}
+.feed-detail{color:var(--muted);font-size:.8rem;margin-top:3px;}
+.sep-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:8px 0 14px 0;}
+.sep-card{border-radius:14px;padding:12px 16px;border:1px solid var(--line);font-size:.82rem;}
+.sep-card b{font-size:.9rem;}
+.stButton>button{border-radius:12px;border:1px solid var(--line);background:rgba(24,43,33,.9);
+ color:var(--ink);font-weight:600;transition:all .18s ease;}
+.stButton>button:hover{border-color:var(--water);color:var(--water);transform:translateY(-1px);
+ box-shadow:0 6px 18px rgba(34,211,238,.15);}
+.stButton>button[kind="primary"],[data-testid="baseButton-primary"]{
+ background:linear-gradient(90deg,#a3e635,#22d3ee)!important;color:#06210f!important;border:none!important;font-weight:800;}
+.stDownloadButton>button{border-radius:12px;border:1px solid #155e63;background:rgba(21,94,99,.25);color:var(--water);font-weight:600;}
+.stDownloadButton>button:hover{border-color:var(--water);box-shadow:0 6px 18px rgba(34,211,238,.18);}
+[data-testid="stRadio"] [role="radiogroup"]{gap:8px;flex-wrap:wrap;}
+[data-testid="stRadio"] [role="radiogroup"] label{background:rgba(19,34,26,.9);border:1px solid var(--line);
+ border-radius:999px;padding:7px 16px;margin:0;transition:all .18s ease;}
+[data-testid="stRadio"] [role="radiogroup"] label>div:first-child{display:none;}
+[data-testid="stRadio"] [role="radiogroup"] label p{font-weight:700;font-size:.85rem;color:var(--muted);}
+[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked){
+ background:linear-gradient(90deg,#22d3ee,#a3e635);border-color:transparent;box-shadow:0 6px 20px rgba(34,211,238,.25);}
+[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p{color:#06210f;}
+[data-testid="stRadio"] [role="radiogroup"] label:hover{border-color:var(--water);}
+.stProgress>div>div>div{background:linear-gradient(90deg,#22d3ee,#a3e635);}
+[data-baseweb="slider"] div[role="slider"]{background:var(--water)!important;box-shadow:0 0 10px rgba(34,211,238,.6);}
+[data-testid="stExpander"]{border:1px solid var(--line);border-radius:14px;background:rgba(19,34,26,.6);}
+[data-testid="stExpander"] summary p{color:var(--ink);font-weight:600;}
+[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:12px;}
+.stAlert{border-radius:14px;border:1px solid var(--line);}
+[data-testid="stToast"]{background:#13221a;border:1px solid var(--line);color:var(--ink);}
+.stTextInput input,.stNumberInput input{background:rgba(19,34,26,.9)!important;color:var(--ink)!important;
+ border-color:var(--line)!important;border-radius:10px!important;}
+[data-testid="stSidebar"] .stButton>button{width:100%;}
+hr{border-color:var(--line);}
+.small-note{color:var(--muted);font-size:.74rem;}
+/* ── Field camera ── */
+.st-key-cam_frame{position:relative;border-radius:20px;overflow:hidden;border:1px solid #24402f;
+ box-shadow:0 24px 70px rgba(0,0,0,.55), inset 0 0 0 1px rgba(34,211,238,.12);background:#0a1410;}
+.st-key-cam_frame [data-testid="stImage"] img,.st-key-cam_frame img,.st-key-cam_frame svg.scene{
+ width:100%;display:block;transition:filter .6s ease,transform .6s ease;transform-origin:50% 55%;}
+.st-key-cam_frame [data-testid="stMarkdownContainer"]{line-height:0;}
+.cam-hud-top{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;gap:8px;
+ flex-wrap:wrap;padding:12px 14px;pointer-events:none;line-height:1.4;
+ background:linear-gradient(180deg,rgba(6,14,10,.72),transparent);}
+.cam-hud-bottom{position:absolute;left:0;right:0;bottom:0;padding:12px 14px;pointer-events:none;line-height:1.35;
+ background:linear-gradient(0deg,rgba(6,14,10,.82),transparent);}
+.cam-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;}
+.cam-card{background:rgba(11,18,14,.74);backdrop-filter:blur(8px);border:1px solid rgba(34,211,238,.28);
+ border-radius:12px;padding:8px 11px;}
+.cam-card .l{color:#9db8a6;font-size:.6rem;letter-spacing:.14em;font-weight:700;}
+.cam-card .v{color:#e9f5ec;font-size:1.12rem;font-weight:800;font-variant-numeric:tabular-nums;}
+.cam-card .s{font-size:.66rem;font-weight:700;}
+.cam-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;
+ background:rgba(6,14,10,.72);border:1px solid rgba(34,211,238,.35);color:#e9f5ec;
+ font-size:.72rem;font-weight:700;backdrop-filter:blur(6px);}
+.cam-scan{position:absolute;left:0;right:0;height:70px;pointer-events:none;
+ background:linear-gradient(180deg,transparent,rgba(34,211,238,.14),transparent);}
+.cam-tint{position:absolute;inset:0;pointer-events:none;}
+.cam-corner{position:absolute;width:26px;height:26px;border:2px solid rgba(34,211,238,.75);pointer-events:none;}
+.sig{display:inline-flex;align-items:flex-end;gap:2px;height:14px;}
+.sig i{width:3px;background:#22d3ee;border-radius:1px;display:inline-block;}
+.ticker{overflow:hidden;border:1px solid var(--line);border-radius:12px;background:rgba(19,34,26,.8);
+ padding:8px 0;margin:10px 0;position:relative;}
+.ticker::before,.ticker::after{content:"";position:absolute;top:0;bottom:0;width:60px;z-index:2;}
+.ticker::before{left:0;background:linear-gradient(90deg,#0f1a14,transparent);}
+.ticker::after{right:0;background:linear-gradient(-90deg,#0f1a14,transparent);}
+.ticker-track{display:inline-flex;gap:34px;white-space:nowrap;will-change:transform;}
+.ticker-item{color:var(--muted);font-size:.78rem;font-weight:600;}
+.ticker-item b{color:var(--ink);}
+.st-key-sidecam{border-radius:14px;overflow:hidden;border:1px solid var(--line);margin:6px 0 2px 0;}
+.st-key-sidecam img,.st-key-sidecam svg{width:100%;display:block;}
+@media (max-width:900px){.kpi-grid{grid-template-columns:repeat(2,1fr);}
+ .sep-grid{grid-template-columns:1fr;}.wordmark{font-size:1.2rem;}
+ .cam-hud-bottom{position:static;background:rgba(6,14,10,.9);}
+ .cam-hud-top{position:static;background:rgba(6,14,10,.9);}}
 </style>
 """
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Small rendering helpers
+# ─────────────────────────────────────────────────────────────────────────────
 
-# ----------------------------------------------------------------------------- callbacks
-def on_crop_change() -> None:
-    cc = crop_cfg(st.session_state.sb_crop)
-    data = load_all(st.session_state.data_version)
-    st.session_state.sc_rent = float(cc["rent"])
-    st.session_state.sc_shrink = float(cc["shrink"])
-    st.session_state.sc_offer = float(round(latest_price(data["clean"], FG, st.session_state.sb_crop, 3)))
-    st.toast(f"Cost defaults switched to {st.session_state.sb_crop} ({cc['mode']})", icon=cc["emoji"])
+def html(block: str) -> None:
+    st.markdown(dedent(block).strip(), unsafe_allow_html=True)
 
 
-def cb_regen() -> None:
-    seed = int(st.session_state.sb_seed)
-    db_exec("DELETE FROM observations")
-    db_exec("DELETE FROM sources")
-    _seed_db(seed)
-    st.session_state.data_version += 1
-    st.session_state.undo = []
-    st.session_state.sim = build_sim(seed)
-    st.toast(f"Dataset regenerated · seed {seed}", icon="🌱")
+def hex_rgba(h: str, a: float) -> str:
+    h = h.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r},{g},{b},{a})"
 
 
-def cb_wipe() -> None:
-    for t in ["observations", "sources", "audit", "scenarios", "meta"]:
-        db_exec(f"DELETE FROM {t}")
-    _seed_db(DEFAULT_SEED)
-    add_audit("wipe", "Full local reset (observations, sources, audit, snapshots)")
-    st.session_state.data_version += 1
-    st.session_state.undo = []
-    st.session_state.sim = build_sim(DEFAULT_SEED)
-    st.toast("Local database wiped and re-seeded", icon="🧹")
+def stress_color(ks: float) -> str:
+    stops = [(0.0, (239, 68, 68)), (0.5, (245, 158, 11)), (1.0, (63, 185, 80))]
+    ks = float(np.clip(ks, 0, 1))
+    for (a, ca), (b, cb) in zip(stops[:-1], stops[1:]):
+        if ks <= b:
+            t = (ks - a) / (b - a)
+            rgb = tuple(int(ca[i] + (cb[i] - ca[i]) * t) for i in range(3))
+            return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+    return "#3fb950"
 
 
-def cb_inject() -> None:
-    s = st.session_state.sim
-    s["queue"].append((st.session_state.lv_shock_market, st.session_state.lv_shock_mag / 100))
-    st.toast(f"Shock queued → {market_cfg(st.session_state.lv_shock_market)['short']}", icon="⚡")
+def spark(vals, color: str, w: int = 118, h: int = 30) -> str:
+    v = np.asarray(vals, float)[-14:]
+    if v.size < 2:
+        v = np.array([0.0, 0.0])
+    lo, hi = float(v.min()), float(v.max())
+    rng = (hi - lo) or 1.0
+    pts = " ".join(f"{i / (len(v) - 1) * w:.1f},{h - 3 - (x - lo) / rng * (h - 6):.1f}"
+                   for i, x in enumerate(v))
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+            f'<polygon points="0,{h} {pts} {w},{h}" fill="{color}" opacity="0.13"/>'
+            f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round"/></svg>')
 
 
-def cb_sim_reset() -> None:
-    s = st.session_state.sim
-    st.session_state.sim = build_sim(s["seed"])
-    st.toast("Feed reset to last observed closes", icon="↺")
+def ring(pct: float, color: str, size: int = 46) -> str:
+    r = 18
+    c = 2 * math.pi * r
+    off = c * (1 - float(np.clip(pct, 0, 1)))
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 46 46">'
+            f'<circle cx="23" cy="23" r="{r}" fill="none" stroke="rgba(233,245,236,.12)" stroke-width="5"/>'
+            f'<circle cx="23" cy="23" r="{r}" fill="none" stroke="{color}" stroke-width="5" stroke-linecap="round" '
+            f'stroke-dasharray="{c:.1f}" stroke-dashoffset="{off:.1f}" transform="rotate(-90 23 23)"/></svg>')
 
 
-def cb_sim_seed() -> None:
-    seed = int(np.random.default_rng().integers(1, 99999))
-    st.session_state.sim = build_sim(seed)
-    st.toast(f"New simulation seed: {seed}", icon="🎲")
+def kpi(label: str, value: str, unit: str, accent: str, delta: str, foot: str, cap: str) -> str:
+    return (f'<div class="kpi-card" style="--accent:{accent}">'
+            f'<div class="kpi-top"><span class="kpi-label">{label}</span><span class="kpi-delta">{delta}</span></div>'
+            f'<div class="kpi-value">{value}<span class="kpi-unit">{unit}</span></div>'
+            f'<div class="kpi-foot">{foot}<span class="kpi-cap">{cap}</span></div></div>')
 
 
-def cb_reset_costs() -> None:
-    cc = crop_cfg(st.session_state.sb_crop)
-    data = load_all(st.session_state.data_version)
-    defaults = dict(sc_fuel=42.0, sc_toll=1.6, sc_cap=90, sc_labor=14.0, sc_pack=22.0,
-                    sc_comm=5.0, sc_hand=18.0, sc_days=21, sc_rent=float(cc["rent"]),
-                    sc_shrink=float(cc["shrink"]), sc_apr=12.0, sc_assum="Base (model)",
-                    sc_custom=0, sc_target="Mumbai Vashi",
-                    sc_offer=float(round(latest_price(data["clean"], FG, st.session_state.sb_crop, 3))))
-    for k, v in defaults.items():
-        st.session_state[k] = v
-    st.toast("Assumptions reset to crop defaults", icon="🧮")
+def meter(label: str, used: float, cap: float, color: str, badge: str = "") -> str:
+    pct = float(np.clip(used / max(cap, 1e-9), 0, 1)) * 100
+    return (f'<div class="meter"><div class="meter-head"><span>{label} {badge}</span>'
+            f'<span class="meter-val">{used:,.0f} / {cap:,.0f} m³</span></div>'
+            f'<div class="meter-track"><div class="meter-fill" style="width:{pct:.0f}%;background:{color}"></div></div></div>')
 
 
-def records_query() -> pd.DataFrame:
-    data = load_all(st.session_state.data_version)
-    df = data["clean"].copy()
-    src = data["sources"].set_index("source_id")["name"].to_dict()
-    q = st.session_state.get("rb_q", "").strip().lower()
-    kinds = st.session_state.get("rb_kind", [])
-    flags = st.session_state.get("rb_flag", [])
-    mkts = st.session_state.get("rb_market", [])
-    crps = st.session_state.get("rb_crop", [])
-    if q:
-        hay = (df["market"] + " " + df["crop"] + " " + df["source_id"] + " " + df["kind"]).str.lower()
-        df = df[hay.str.contains(q, regex=False)]
-    if kinds:
-        df = df[df["kind"].isin(kinds)]
-    if flags:
-        df = df[df["flag"].isin(flags)]
-    if mkts:
-        df = df[df["market"].isin(mkts)]
-    if crps:
-        df = df[df["crop"].isin(crps)]
-    sort = st.session_state.get("rb_sort", "Date ↓ (newest)")
-    df = df.sort_values({"Date ↓ (newest)": ("date", False), "Price ↓": ("price", False),
-                         "Price ↑": ("price", True), "Market A→Z": ("market", True)}[sort][0],
-                        ascending={"Date ↓ (newest)": False, "Price ↓": False,
-                                   "Price ↑": True, "Market A→Z": True}[sort])
-    df["source_name"] = df["source_id"].map(src).fillna("unknown")
-    return df.reset_index(drop=True)
+def section_title(icon: str, title: str, sub: str) -> None:
+    html(f'<div class="section-head"><div class="section-title">{icon} {title}</div>'
+         f'<div class="section-sub">{sub}</div></div>')
 
 
-def _selected_ids() -> list[str]:
-    sel = st.session_state.get("rec_sel")
-    try:
-        rows = list(sel.selection.rows)
-    except Exception:
-        return []
-    df = records_query()
-    rows = [r for r in rows if r < len(df)]
-    return df.iloc[rows]["obs_id"].tolist() if rows else []
-
-
-def cb_delete() -> None:
-    sel = st.session_state.get("rec_sel")
-    try:
-        rows = list(sel.selection.rows)
-    except Exception:
-        rows = []
-    df = records_query()
-    rows = [r for r in rows if r < len(df)]
-    if not rows:
-        return
-    victim = df.iloc[rows][OBS_COLS]
-    st.session_state.undo.append(victim)
-    st.session_state.undo = st.session_state.undo[-5:]
-    ids = victim["obs_id"].tolist()
-    with contextlib.closing(db()) as c:
-        c.executemany("DELETE FROM observations WHERE obs_id=?", [(i,) for i in ids])
-        c.commit()
-    add_audit("delete", f"{len(ids)} observations removed (undo available)")
-    st.session_state.data_version += 1
-    st.toast(f"Deleted {len(ids)} records — Undo available below", icon="🗑")
-
-
-def cb_undo() -> None:
-    if not st.session_state.undo:
-        return
-    victim = st.session_state.undo.pop()
-    db_insert_obs(victim)
-    add_audit("undo", f"{len(victim)} observations restored")
-    st.session_state.data_version += 1
-    st.toast(f"Restored {len(victim)} records", icon="↩️")
-
-
-def cb_edit() -> None:
-    ids = _selected_ids()
-    if len(ids) != 1:
-        return
-    db_exec("UPDATE observations SET price=?, grade=?, flag='edited' WHERE obs_id=?",
-            (float(st.session_state.ed_price), st.session_state.ed_grade, ids[0]))
-    add_audit("edit", f"{ids[0]} price → {st.session_state.ed_price}")
-    st.session_state.data_version += 1
-    st.toast(f"Updated {ids[0]}", icon="✏️")
-
-
-def cb_ingest() -> None:
-    pack = st.session_state.get("upload_pack")
-    if not pack or pack.get("error") or not len(pack["valid"]):
-        return
-    register_source(**pack["source"])
-    db_insert_obs(pack["valid"])
-    meta_set("last_upload_hash", pack["hash"])
-    add_audit("ingest", f"{len(pack['valid'])} uploaded rows · {pack['filename']} · sha256:{pack['hash']}")
-    st.session_state.data_version += 1
-    st.toast(f"Ingested {len(pack['valid'])} observations with evidence", icon="📥")
-
-
-def cb_save_snap() -> None:
-    payload = st.session_state.get("last_payload")
-    if not payload:
-        return
-    name = st.session_state.get("snap_name", "").strip() or f"{payload['ctx']['crop']} plan"
-    db_exec("INSERT INTO scenarios (created_at, name, crop, payload) VALUES (?,?,?,?)",
-            (datetime.now().isoformat(timespec="seconds"), name, payload["ctx"]["crop"],
-             json.dumps(payload)))
-    add_audit("save-scenario", name)
-    st.toast(f"Snapshot saved: {name}", icon="💾")
-
-
-def cb_load_snap(snap_id: int) -> None:
-    d = db_df("SELECT payload FROM scenarios WHERE id=?", (snap_id,))
-    if not len(d):
-        return
-    p = json.loads(d.iloc[0]["payload"])
-    st.session_state.sb_crop = p["ctx"]["crop"]
-    st.session_state.sb_qty = p["ctx"]["qty"]
-    mapping = dict(sc_fuel="fuel", sc_toll="toll", sc_cap="cap", sc_labor="labor", sc_pack="pack",
-                   sc_comm="comm", sc_hand="hand", sc_days="days", sc_rent="rent",
-                   sc_shrink="shrink", sc_apr="apr", sc_offer="offer", sc_target="target",
-                   sc_assum="assum_label", sc_custom="custom")
-    for wk, ak in mapping.items():
-        if ak in p["a"]:
-            st.session_state[wk] = p["a"][ak]
-    st.toast("Snapshot loaded into the workbench", icon="📂")
-
-
-def cb_del_snap(snap_id: int) -> None:
-    db_exec("DELETE FROM scenarios WHERE id=?", (snap_id,))
-    add_audit("delete-scenario", f"snapshot #{snap_id}")
-    st.toast("Snapshot deleted", icon="🗑")
-
-
-# ----------------------------------------------------------------------------- upload parsing
-def parse_upload(file: Any) -> dict[str, Any]:
-    raw = file.getvalue()
-    h = hashlib.sha256(raw).hexdigest()[:16]
-    out: dict[str, Any] = dict(hash=h, filename=file.name, error=None, valid=pd.DataFrame(),
-                               stats={}, source={}, preview=pd.DataFrame())
-    try:
-        df = pd.read_csv(io.BytesIO(raw))
-    except Exception as e:
-        out["error"] = f"Could not parse CSV: {e}"
-        return out
-    required = ["date", "market", "crop", "price_inr_quintal"]
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        out["error"] = "Missing required columns: " + ", ".join(missing)
-        return out
-    out["preview"] = df.head(8)
-    n0 = len(df)
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df["price_inr_quintal"] = pd.to_numeric(df["price_inr_quintal"], errors="coerce")
-    bad = int((df["date"].isna() | df["price_inr_quintal"].isna() |
-               (df["price_inr_quintal"] <= 0) | df["market"].isna() | df["crop"].isna()).sum())
-    ok = df.dropna(subset=required)
-    ok = ok[ok["price_inr_quintal"] > 0].copy()
-    existing = load_all(st.session_state.data_version)["clean"]
-    keys = set(zip(existing["date"].dt.strftime("%Y-%m-%d"), existing["market"],
-                   existing["crop"], existing["price"].round(2)))
-    ok["_k"] = list(zip(ok["date"].dt.strftime("%Y-%m-%d"), ok["market"], ok["crop"],
-                        ok["price_inr_quintal"].round(2)))
-    dup = int(ok["_k"].isin(keys).sum())
-    ok = ok[~ok["_k"].isin(keys)].drop(columns=["_k"])
-    sid = f"SRC-UPL-{h}"
-    now = datetime.now().isoformat(timespec="seconds")
-    src_name = str(ok["source_name"].iloc[0]) if "source_name" in ok.columns and len(ok) else file.name
-    lic = str(ok["license"].iloc[0]) if "license" in ok.columns and len(ok) else "User-provided — verify redistribution rights"
-    url = str(ok["url"].iloc[0]) if "url" in ok.columns and len(ok) else "local-upload"
-    valid = pd.DataFrame(dict(
-        obs_id=[f"UPL-{h}-{i:05d}" for i in range(len(ok))],
-        date=ok["date"].dt.strftime("%Y-%m-%d"), market=ok["market"].astype(str),
-        region=ok["market"].map(lambda m: market_cfg(m)["region"]), crop=ok["crop"].astype(str),
-        price=ok["price_inr_quintal"].astype(float),
-        arrivals=pd.to_numeric(ok.get("arrivals_tonnes"), errors="coerce"),
-        grade=ok["grade"].astype(str) if "grade" in ok.columns else "FAQ",
-        source_id=sid, kind="UPLOADED", flag="ok", ingested_at=now))
-    out["valid"] = valid[OBS_COLS] if len(valid) else pd.DataFrame(columns=OBS_COLS)
-    out["stats"] = dict(rows=n0, rejected=bad, duplicates=dup, accepted=len(valid))
-    out["source"] = dict(source_id=sid, name=src_name, typ="user-upload", license_=lic, url=url,
-                         reliability=0.6, notes=f"CSV upload {file.name} · sha256:{h}")
-    return out
-
-
-# ----------------------------------------------------------------------------- UI: sidebar & hero
-def render_sidebar(data: dict) -> dict:
-    clean = data["clean"]
-    with st.sidebar:
-        st.markdown('<div style="display:flex;align-items:center;gap:10px;margin:4px 0 2px">'
-                    '<span style="font-size:30px">🌾</span>'
-                    '<div><div style="font-family:Fraunces,Georgia,serif;font-size:24px;'
-                    'font-weight:700;color:#eef3ea">Agri<span style="color:#a3e635">Pulse</span></div>'
-                    '<div style="font-size:10.5px;letter-spacing:.18em;color:#9db3a4;'
-                    'font-family:JetBrains Mono,monospace">FARMGATE INTELLIGENCE</div></div></div>',
-                    unsafe_allow_html=True)
-        st.caption("Work left → right: Live → Explorer → Forecast → Planner → Data.")
-        st.divider()
-        sec("Farm profile", "👩🏽‍🌾")
-        crops = list(CROPS.keys()) + sorted(set(clean["crop"]) - set(CROPS))
-        st.selectbox("Crop to sell", crops, key="sb_crop", on_change=on_crop_change,
-                     format_func=lambda c: f"{crop_cfg(c)['emoji']} {c}")
-        st.slider("Harvest ready (quintals)", 10, 300, 90, 5, key="sb_qty",
-                  help="1 quintal = 100 kg. Default demo: 90 q ≈ a 9-tonne truckload.")
-        st.selectbox("Grade", ["FAQ", "A", "B"], key="sb_grade")
-        st.date_input("Harvest date", value=pd.Timestamp.today(), key="sb_date")
-        st.divider()
-        sec("Dataset", "🗄")
-        seed = meta_get("seed", str(DEFAULT_SEED))
-        span = (clean["date"].max() - clean["date"].min()).days if len(clean) else 0
-        n_src = len(data["sources"])
-        size_kb = DB_PATH.stat().st_size / 1024 if DB_PATH.exists() else 0
-        st.markdown(
-            f'<div class="ap-card"><div class="ap-k-label">Local ledger · SQLite</div>'
-            f'<div class="ap-k-sub" style="margin-top:6px;line-height:1.9">'
-            f'📦 <b style="color:#eef3ea">{len(clean):,}</b> clean observations '
-            f'({data["raw_rows"]:,} raw)<br>'
-            f'🗓 <b style="color:#eef3ea">{span}</b> days · '
-            f'<b style="color:#eef3ea">{clean["market"].nunique()}</b> markets · '
-            f'<b style="color:#eef3ea">{clean["crop"].nunique()}</b> crops<br>'
-            f'🧾 <b style="color:#eef3ea">{n_src}</b> registered sources · '
-            f'💽 {size_kb:,.0f} KB<br>'
-            f'🎲 seed <b style="color:#a3e635">{esc(seed)}</b> · '
-            f'<span class="ap-delta flat">SIMULATED DATA</span></div></div>',
-            unsafe_allow_html=True)
-        st.number_input("Simulation seed", 1, 99999999, int(seed), 1, key="sb_seed")
-        st.button("🌱 Regenerate dataset", on_click=cb_regen, **stretch(st.button))
-        checks = st.session_state.get("checks", [])
-        passed = sum(1 for _, ok in checks if ok)
-        tone = "#4ade80" if passed == len(checks) else "#fbbf24"
-        st.markdown(f'<div class="ap-mini" style="margin-top:10px;color:{tone}">'
-                    f'✓ Self-checks {passed}/{len(checks)} passed</div>', unsafe_allow_html=True)
-        with st.expander("Self-check details"):
-            for name, ok in checks:
-                st.markdown(f"{'✅' if ok else '❌'} {name}")
-        with st.expander("⚠️ Danger zone"):
-            st.checkbox("I understand this wipes local records & snapshots", key="wipe_ok")
-            st.button("🧹 Wipe & re-seed database", on_click=cb_wipe,
-                      disabled=not st.session_state.get("wipe_ok", False), **stretch(st.button))
-        st.divider()
-        st.caption("🔒 Offline · no API keys · synthetic CC0-style data · audit capped at 500 "
-                   "events · nothing leaves this machine. Prices shown are simulated and "
-                   "never a guarantee of future prices or profits.")
-    return dict(crop=st.session_state.sb_crop, qty=st.session_state.sb_qty,
-                grade=st.session_state.sb_grade, hdate=st.session_state.sb_date)
-
-
-def render_hero(data: dict, ctx: dict) -> None:
-    clean, crop = data["clean"], ctx["crop"]
-    s = st.session_state.sim
-    live = s["running"]
-    badge = (f'<span class="ap-live"><span class="dot{"" if live else " paused"}"></span>'
-             f'{"LIVE SIMULATION" if live else "FEED PAUSED"} · tick {s["tick"]}</span>')
-    nk_series = clean[(clean["market"] == "Nashik APMC") & (clean["crop"] == crop)] \
-        .sort_values("date")["price"].tail(60).tolist()
-    datestr = datetime.now().strftime("%a, %d %b %Y")
-    st.markdown(f'''
-    <div class="ap-hero"><div class="ap-hero-flex">
-      <div>{badge}
-        <div class="ap-eyebrow">Simulated market intelligence · offline demo</div>
-        <h1>Agri<em>Pulse</em> — sell the harvest,<br>not the guesswork.</h1>
-        <div class="ap-tag">Compare farmgate offers, wholesale mandis, transport costs and
-        storage windows under explicit price assumptions — with evidence behind every number.</div>
-        <div class="ap-chips">
-          <span class="ap-chip">📍 Farm: Nashik Rural, Maharashtra</span>
-          <span class="ap-chip">{crop_cfg(crop)["emoji"]} {esc(crop)} · {ctx["qty"]} quintals</span>
-          <span class="ap-chip">🗓 {datestr}</span>
-          <span class="ap-chip">🧾 grade {esc(ctx["grade"])}</span>
-        </div>
+def separation_banner() -> None:
+    html("""
+    <div class="sep-grid">
+      <div class="sep-card" style="border-left:4px solid #22d3ee;background:rgba(34,211,238,.06)">
+        <b>🧪 SIMULATED DEMAND — active</b><br>
+        All crop water requirements are <b>model estimates</b> (FAO-56 style ETc·Ks soil-water balance)
+        driven by <b>synthetic telemetry</b>: weather, soil moisture and source flows generated from a fixed seed.
       </div>
-      <div class="ap-hero-spark">{spark_svg(nk_series, PAL["leaf"], 200, 52)}
-        <small>Nashik · 60-day observed (simulated)</small></div>
-    </div></div>''', unsafe_allow_html=True)
-    note("⚠️ <b>All prices are synthetically simulated for demonstration.</b> Forecasts are "
-         "statistical estimates with uncertainty — <b>not guarantees of future prices or profits</b>. "
-         "Observed data, model predictions and your assumptions are kept separate throughout. "
-         "Verify with local mandi quotations before acting.")
-
-    def d4w(m: str) -> float:
-        d = clean[(clean["market"] == m) & (clean["crop"] == crop)].sort_values("date")["price"]
-        if len(d) < 35:
-            return 0.0
-        return float((d.tail(7).mean() / d.iloc[-35:-28].mean() - 1) * 100)
-
-    fg = latest_price(clean, FG, crop, 3)
-    nk = latest_price(clean, "Nashik APMC", crop)
-    metros = {m: latest_price(clean, m, crop) for m in ["Pune Gultekdi", "Mumbai Vashi", "Delhi Azadpur"]}
-    best_m = max(metros, key=metros.get)
-    yr = clean[(clean["market"] == "Nashik APMC") & (clean["crop"] == crop)] \
-        .sort_values("date")["price"].tail(364)
-    wk = weekly_series(st.session_state.data_version, "Nashik APMC", crop)
-    vol = float(wk.pct_change().std() * np.sqrt(52) * 100) if len(wk) > 5 else 0.0
-    cards = [
-        kpi_card("Farmgate offer · now", fmt_inr(fg), f"{fmt_pct(d4w(FG))} vs 4 weeks ago",
-                 "lime", 0, spark_svg(clean[(clean['market'] == FG) & (clean['crop'] == crop)]
-                                      .sort_values('date')['price'].tail(40).tolist(), PAL["lime"])),
-        kpi_card("Nashik wholesale", fmt_inr(nk), f"{fmt_pct(d4w('Nashik APMC'))} vs 4 weeks ago",
-                 "leaf", 70),
-        kpi_card("Best metro (observed)", fmt_inr(metros[best_m]),
-                 f"{market_cfg(best_m)['short']} · {market_cfg(best_m)['km']} km away", "amber", 140),
-        kpi_card("52-week range · Nashik", f"{fmt_inr(yr.min())} – {fmt_inr(yr.max())}",
-                 "observed simulated history", "sky", 210),
-        kpi_card("Annualised volatility", f"{vol:.0f}%", "weekly returns · √52 scaling",
-                 "berry", 280),
-    ]
-    st.markdown(grid(cards), unsafe_allow_html=True)
-    st.caption("KPIs above use the latest **observed** records from the simulated dataset — "
-               "the live feed below is a separate interactive session.")
+      <div class="sep-card" style="border-left:4px solid #f59e0b;background:rgba(245,158,11,.06)">
+        <b>📏 MEASURED IRRIGATION REQUIREMENT — not connected</b><br>
+        No calibrated soil probes, flow meters or agronomist-verified crop coefficients are attached.
+        Real deployment requires field measurement, sensor validation and <b>human approval before any operation</b>.
+      </div>
+    </div>""")
 
 
-# ----------------------------------------------------------------------------- UI: live tab
-def render_live_console(data: dict) -> None:
-    sec("Simulation console — steer the live synthetic feed", "🎛")
-    c1, c2, c3, c4 = st.columns([1.1, 1, 1, 1])
-    with c1:
-        st.toggle("▶ Run live feed", value=True, key="lv_run")
-    with c2:
-        st.slider("Tick interval (s)", 1, 8, 2, 1, key="lv_speed")
-    with c3:
-        st.slider("Volatility ×", 0.2, 3.0, 1.0, 0.1, key="lv_vol")
-    with c4:
-        st.slider("Drift (%/tick)", -0.15, 0.15, 0.0, 0.01, key="lv_drift", format="%.2f")
-    c5, c6, c7, c8, c9 = st.columns([1.4, 1, 0.9, 0.9, 0.9])
-    with c5:
-        st.selectbox("Shock target market", list(MARKETS.keys()), index=3, key="lv_shock_market",
-                     format_func=lambda m: market_cfg(m)["short"])
-    with c6:
-        st.slider("Shock size (%)", -30, 30, 18, 1, key="lv_shock_mag")
-    with c7:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        st.button("⚡ Inject shock", on_click=cb_inject, **stretch(st.button))
-    with c8:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        st.button("↺ Reset feed", on_click=cb_sim_reset, **stretch(st.button))
-    with c9:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        st.button("🎲 New seed", on_click=cb_sim_seed, **stretch(st.button))
-    s = st.session_state.sim
-    s["running"] = bool(st.session_state.lv_run)
-    s["interval"] = float(st.session_state.lv_speed)
-    s["vol"] = float(st.session_state.lv_vol)
-    s["drift"] = float(st.session_state.lv_drift)
-    b1, b2, _ = st.columns([1, 1, 2])
-    pending = sum(1 for r in s["records"] if r[0] > s["committed"])
-    with b1:
-        if st.button(f"💾 Commit session to ledger ({pending:,} new)", disabled=pending == 0,
-                     **stretch(st.button)):
-            n = commit_sim(s)
-            if n:
-                st.session_state.data_version += 1
-                st.toast(f"Committed {n:,} live observations with evidence", icon="💾")
-                st.rerun()
-    with b2:
-        st.download_button("⬇ Export session CSV", session_records_df(s).to_csv(index=False),
-                           file_name="agripulse_live_session.csv", mime="text/csv",
-                           **stretch(st.download_button))
+def theme(fig: go.Figure, height: int = 380, legend: bool = True) -> go.Figure:
+    fig.update_layout(
+        height=height, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(16,26,20,.55)",
+        font=dict(family="Segoe UI, sans-serif", color=INK, size=12),
+        margin=dict(l=10, r=10, t=34, b=10), showlegend=legend,
+        legend=dict(orientation="h", y=1.12, x=0, bgcolor="rgba(0,0,0,0)"),
+        hoverlabel=dict(bgcolor="#13221a", bordercolor="#24402f", font=dict(color=INK)))
+    fig.update_xaxes(gridcolor="rgba(163,230,53,.08)", zerolinecolor="rgba(233,245,236,.15)")
+    fig.update_yaxes(gridcolor="rgba(163,230,53,.08)", zerolinecolor="rgba(233,245,236,.15)")
+    return fig
 
 
-def render_live_fragment() -> None:
-    s = st.session_state.sim
-    now = time.time()
-    if s["running"]:
-        if now - s["last"] >= s["interval"] * 0.9:
-            n = min(max(1, int((now - s["last"]) / s["interval"])), 400)
-            advance_sim(s, n)
-            s["last"] = now
-    else:
-        s["last"] = now
-    crop = st.session_state.get("sb_crop", "Tomato")
-    order = list(MARKETS.keys())
-    cards = []
-    for i, m in enumerate(order):
-        pair = (m, crop)
-        if pair not in s["prices"]:
-            continue
-        p = s["prices"][pair]
-        hist = list(s["hist"][pair])
-        prev = hist[-2] if len(hist) > 1 else p
-        dt = (p / prev - 1) * 100
-        ds = (p / s["anchors"][pair] - 1) * 100
-        cls = "up" if dt > 0.02 else ("down" if dt < -0.02 else "flat")
-        arrow = "▲" if dt > 0.02 else ("▼" if dt < -0.02 else "•")
-        shocked = abs(s["shocks"].get(pair, 0.0)) > 0.004
-        col = PAL["leaf"] if ds >= 0 else PAL["rose"]
-        cards.append(
-            f'<div class="ap-card{" ap-shocked" if shocked else ""}" style="animation-delay:{i * 60}ms">'
-            f'<div class="ap-k-label">{esc(market_cfg(m)["short"])} '
-            f'{"⚡" if shocked else ""} · {market_cfg(m)["km"]} km</div>'
-            f'<div class="ap-tick-price" style="color:{PAL["ink"]}">{fmt_inr(p)}'
-            f'<span style="font-size:11px;color:#9db3a4"> /q</span></div>'
-            f'<span class="ap-delta {cls}">{arrow} {fmt_pct(dt, 2)}</span> '
-            f'<span class="ap-k-sub">session {fmt_pct(ds)}</span>'
-            f'{spark_svg(hist[-42:], col)}</div>')
-    st.markdown(grid(cards), unsafe_allow_html=True)
-    elapsed = int(now - s["t0"])
-    status = ("LIVE" if s["running"] else "PAUSED")
-    st.markdown(f'<div class="ap-status"><span class="ap-mini">● {status}</span>'
-                f'<span class="ap-mini">tick {s["tick"]:,}</span>'
-                f'<span class="ap-mini">elapsed {elapsed // 60:02d}:{elapsed % 60:02d}</span>'
-                f'<span class="ap-mini">seed {s["seed"]}</span>'
-                f'<span class="ap-mini">vol ×{s["vol"]:.1f}</span>'
-                f'<span class="ap-mini">drift {s["drift"]:+.2f}%/tick</span>'
-                f'<span class="ap-mini">committed ≤ tick {s["committed"]:,}</span></div>',
-                unsafe_allow_html=True)
-    left, right = st.columns([2.1, 1])
-    with left:
-        fig = go.Figure()
-        for m in order:
-            pair = (m, crop)
-            if pair not in s["hist"]:
+PLOT_CFG = {"displayModeBar": False, "responsive": True}
+STRESS_SCALE = [[0, "#ef4444"], [0.5, "#f59e0b"], [1, "#3fb950"]]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Field camera asset + live scene
+# ─────────────────────────────────────────────────────────────────────────────
+
+@st.cache_resource
+def field_scene() -> dict:
+    """Load the smart-irrigation photo if the user saved it beside app.py."""
+    for name in SCENE_FILES:
+        p = Path(name)
+        if p.exists():
+            try:
+                return {"bytes": p.read_bytes(), "kind": "photo", "source": f"local photo · {name}"}
+            except OSError:
                 continue
-            vals = list(s["hist"][pair])[-90:]
-            xs = list(range(s["tick"] - len(vals) + 1, s["tick"] + 1))
-            fig.add_trace(go.Scatter(x=xs, y=vals, mode="lines", name=market_cfg(m)["short"],
-                                     line=dict(color=market_cfg(m)["color"], width=2.2),
-                                     hovertemplate="%{y:,.0f} ₹/q<extra>" + market_cfg(m)["short"] + "</extra>"))
-        fig.update_layout(height=330, hovermode="x unified",
-                          xaxis_title="simulation tick", yaxis_title="₹ / quintal",
-                          legend=dict(orientation="h", y=1.18))
-        st.plotly_chart(fig, key="live_chart", config=CHART_CFG, **stretch(st.plotly_chart))
-        st.caption(f"{crop_cfg(crop)['emoji']} {crop} · mean-reverting random walk around each "
-                   "market's last simulated close · deterministic given the seed · "
-                   "**this is a simulation, not a market feed**.")
-    with right:
-        st.markdown('<div class="ap-k-label" style="margin-bottom:8px">EVENT STREAM</div>',
-                    unsafe_allow_html=True)
-        evs = [e for e in list(s["events"]) if e["crop"] in (crop, "*")][-7:][::-1]
-        if not evs:
-            st.caption("Quiet tape… inject a shock ⚡ or raise volatility.")
-        html_evs = "".join(f'<div class="ap-ev {e["tone"]}"><time>{esc(e["t"])}</time>'
-                           f'<span>{esc(e["msg"])}</span></div>' for e in evs)
-        st.markdown(html_evs or '<div class="ap-ev info">Waiting for events…</div>',
-                    unsafe_allow_html=True)
+    return {"bytes": None, "kind": "schematic", "source": "live SVG recreation (offline)"}
 
 
-def render_live(data: dict) -> None:
-    render_live_console(data)
-    interval = float(st.session_state.lv_speed) if st.session_state.lv_run else None
-    st.fragment(run_every=interval)(render_live_fragment)()
-    st.markdown('''<div class="ap-story">
-    <b>🎬 The decision in front of you.</b> Sunita's <b>90 quintals of tomatoes</b> are graded and
-    ready near Nashik. The farmgate buyer is on the phone, the Nashik mandi is 18 km away,
-    Vashi pays a metro premium 168 km down the expressway, and a cold room could hold the crop
-    three weeks for the monsoon price peak — minus rent, shrinkage and interest.
-    <br><br><b>1)</b> Watch the tape here & inject a shock. <b>2)</b> Check spreads in
-    <i>Market explorer</i>. <b>3)</b> Backtest a forecast in <i>Forecast lab</i>.
-    <b>4)</b> Rank all seven selling scenarios in <i>Scenario planner</i> and export the plan.
-    </div>''', unsafe_allow_html=True)
-    with st.expander("🎥 Demo scripts — cinematic & technical walkthroughs"):
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("""**Cinematic — “Before the harvest leaves the farm”**
-1. Open on the live tape: five mandis breathing, event stream flickering.
-2. Inject a **+18% shock into Vashi** — watch the card glow and the tape react.
-3. Cut to *Market explorer*: the farmgate–wholesale gap, the metro premium heatmap.
-4. *Forecast lab*: dashed amber forecast inside its uncertainty band, holdout verdict.
-5. *Scenario planner*: seven ranked nets, the waterfall, the break-even line.
-6. Close on the exported Markdown plan — cautious, evidence-backed, no promises.""")
-        with c2:
-            st.markdown("""**Technical — “Import records, compare scenarios”**
-1. *Data & evidence*: download the CSV template, upload a permitted public export.
-2. Show validation counts, the SHA-256 fingerprint and the new ledger source.
-3. Search / filter / sort records; bulk-select two rows, delete, then **Undo**.
-4. Edit one price inline; show the audit trail entry.
-5. *Forecast lab*: switch models, compare MAE/RMSE/MAPE vs seasonal-naïve on the holdout.
-6. *Scenario planner*: drag storage days & fuel rate — ranking, tornado and break-even
-   recompute live. Save a snapshot, reload it, export the report.""")
+def scene_grade(cfg: Config, run: dict, d: int, mode: str):
+    """CSS grade tied to the live scenario; returns (filter, tint, label)."""
+    if mode == "Auto (scenario-linked)":
+        drought = float(np.clip((0.85 - cfg.supply) / 0.55, 0, 1))
+        rain = float(run["weather"].rain[d]) > 0.5
+        sep = 0.45 * drought
+        sat = 1 + 0.35 * drought - (0.25 if rain else 0)
+        hue = -14 * drought + (12 if rain else 0)
+        bri = 1 - 0.10 * drought + 0.02 * cfg.heat / 35
+        con = 1 + 0.08 * drought
+        filt = (f"sepia({sep:.2f}) saturate({sat:.2f}) hue-rotate({hue:.0f}deg) "
+                f"brightness({bri:.2f}) contrast({con:.2f})")
+        label = "Drought grade" if drought > 0.35 else ("Rain-washed" if rain else "Daylight")
+        tint = "rgba(245,158,11,.07)" if drought > 0.35 else ("rgba(56,189,248,.08)" if rain else "transparent")
+        return filt, tint, label
+    if mode == "Drought":
+        return "sepia(.5) saturate(1.4) hue-rotate(-16deg) brightness(.92) contrast(1.1)", "rgba(245,158,11,.10)", "Drought"
+    if mode == "Night ops":
+        return "brightness(.42) contrast(1.15) saturate(.55)", "rgba(12,24,48,.45)", "Night ops"
+    if mode == "Thermal stress":
+        return "grayscale(1) sepia(1) saturate(4) hue-rotate(-35deg) contrast(1.2) brightness(1.05)", "rgba(239,68,68,.10)", "Thermal"
+    return "none", "transparent", "Daylight"
 
 
-# ----------------------------------------------------------------------------- UI: explorer
-def render_explorer(data: dict) -> None:
-    clean = data["clean"]
-    crop = st.session_state.sb_crop
-    rep = data["report"]
-    sec("Cleaning report — what the pipeline fixed", "🧼")
-    st.markdown(grid([
-        kpi_card("Duplicates removed", f"{rep['duplicates_removed']:,}", "exact date·market·crop·price", "sky", 0),
-        kpi_card("Invalid prices dropped", f"{rep['invalid_removed']:,}", "zero / negative sentinels", "rose", 60),
-        kpi_card("Outliers capped", f"{rep['outliers_capped']:,}", "rolling median ± MAD gate", "amber", 120),
-        kpi_card("Gaps interpolated", f"{rep['gaps_filled']:,}", "≤3-day linear fills, flagged", "leaf", 180),
-        kpi_card("Rows kept", f"{rep['clean_rows']:,}", f"from {rep['raw_rows']:,} raw", "lime", 240),
-    ]), unsafe_allow_html=True)
-    with st.expander("Cleaning method & flag semantics"):
-        st.markdown("""1. **Dedupe** exact (date, market, crop, price, grade) tuples.
-2. **Drop invalid** prices ≤ 0 (sentinels) — missing values are kept for step 4.
-3. **Cap extremes**: |price − rolling-median₂₈| > max(6·MAD₂₈, 0.18·median) **and** price
-outside [0.45×, 2.2×] the median → capped to the boundary, flag `outlier_capped`.
-Genuine shocks (≤ ~35%) are preserved.
-4. **Interpolate** gaps ≤ 3 days per series (flag `gap_filled`); longer gaps dropped
-(`unfilled_dropped`) and handled by weekly resampling.
-Every flag is visible per record in **Data & evidence**.""")
-
-    sec("Filters", "🎚")
-    f1, f2, f3, f4 = st.columns([1.2, 1.6, 1, 1.4])
-    regions = ["All regions"] + sorted({market_cfg(m)["region"] for m in clean["market"].unique()})
-    with f1:
-        region = st.selectbox("Region", regions, key="ex_region")
-    avail = [m for m in MARKETS if m in set(clean["market"])]
-    if region != "All regions":
-        avail = [m for m in avail if market_cfg(m)["region"] == region]
-    with f2:
-        mkts = st.multiselect("Markets", avail, default=avail, key="ex_markets",
-                              format_func=lambda m: market_cfg(m)["short"])
-    with f3:
-        freq = st.radio("Resolution", ["Daily", "Weekly"], horizontal=True, key="ex_freq")
-    with f4:
-        dmin, dmax = clean["date"].min().date(), clean["date"].max().date()
-        rng = st.date_input("Date window", value=(dmax - timedelta(days=365), dmax),
-                            min_value=dmin, max_value=dmax, key="ex_range")
-    if not isinstance(rng, (tuple, list)) or len(rng) != 2:
-        rng = (dmax - timedelta(days=365), dmax)
-    d0, d1 = pd.Timestamp(rng[0]), pd.Timestamp(rng[1])
-    mkts = mkts or avail
-    sub = clean[(clean["crop"] == crop) & clean["market"].isin(mkts) &
-                clean["date"].between(d0, d1)]
-
-    sec(f"{crop_cfg(crop)['emoji']} {crop} price paths — observed (simulated)", "📈")
-    fig = go.Figure()
-    for m in mkts:
-        d = sub[sub["market"] == m].set_index("date")["price"].sort_index()
-        if freq == "Weekly":
-            d = d.resample("W-MON").mean().dropna()
-        fig.add_trace(go.Scatter(x=d.index, y=d.values, mode="lines",
-                                 name=market_cfg(m)["short"],
-                                 line=dict(color=market_cfg(m)["color"], width=2)))
-    fig.update_layout(height=460, hovermode="x unified", yaxis_title="₹ / quintal",
-                      legend=dict(orientation="h", y=1.1))
-    fig.update_xaxes(rangeslider_visible=True, rangeselector=dict(
-        buttons=[dict(count=1, label="1m", step="month", stepmode="backward"),
-                 dict(count=3, label="3m", step="month", stepmode="backward"),
-                 dict(count=6, label="6m", step="month", stepmode="backward"),
-                 dict(count=1, label="1y", step="year", stepmode="backward"),
-                 dict(step="all", label="All")],
-        bgcolor="#16211b", activecolor="#35502f", font=dict(color="#eef3ea")))
-    st.plotly_chart(fig, config=CHART_CFG, **stretch(st.plotly_chart))
-    if st.button("🖼 Prepare interactive chart export (.html)", key="ex_prep"):
-        st.session_state.export_chart = True
-    if st.session_state.get("export_chart"):
-        st.download_button("⬇ Download chart (.html, offline-ready)",
-                           fig.to_html(include_plotlyjs=True, full_html=True),
-                           file_name=f"agripulse_{crop.lower()}_paths.html", mime="text/html",
-                           key="ex_charthtml")
-
-    c1, c2 = st.columns(2)
-    with c1:
-        sec("Farmgate vs wholesale — the gap", "⚖️")
-        fg_d = clean[(clean["market"] == FG) & (clean["crop"] == crop) &
-                     clean["date"].between(d0, d1)].set_index("date")["price"].sort_index()
-        nk_d = clean[(clean["market"] == "Nashik APMC") & (clean["crop"] == crop) &
-                     clean["date"].between(d0, d1)].set_index("date")["price"].sort_index()
-        f2fig = go.Figure()
-        f2fig.add_trace(go.Scatter(x=fg_d.index, y=fg_d.values, name="Farmgate (observed)",
-                                   line=dict(color=PAL["lime"], width=2)))
-        f2fig.add_trace(go.Scatter(x=nk_d.index, y=nk_d.values, name="Nashik wholesale (observed)",
-                                   line=dict(color=PAL["leaf"], width=2), fill="tonexty",
-                                   fillcolor="rgba(74,222,128,0.10)"))
-        gap = latest_price(clean, "Nashik APMC", crop) - latest_price(clean, FG, crop, 3)
-        f2fig.update_layout(height=320, hovermode="x unified", yaxis_title="₹ / quintal")
-        st.plotly_chart(f2fig, config=CHART_CFG, **stretch(st.plotly_chart))
-        st.caption(f"Current gap ≈ **{fmt_inr(gap)}/q**. It must cover transport, commission, "
-                   "handling and trader margin — it is **not pure profit** for the farmer.")
-    with c2:
-        sec("Metro premium over farmgate — all crops", "🗺")
-        crops_all = [c for c in CROPS if c in set(clean["crop"])]
-        ws = [m for m in MARKETS if m in set(clean["market"])]
-        z, text = [], []
-        for c in crops_all:
-            base = latest_price(clean, FG, c)
-            row_z, row_t = [], []
-            for m in ws:
-                p = latest_price(clean, m, c)
-                row_z.append((p / base - 1) * 100 if base else 0)
-                row_t.append(fmt_inr(p))
-            z.append(row_z)
-            text.append(row_t)
-        hfig = go.Figure(go.Heatmap(
-            z=z, x=[market_cfg(m)["short"] for m in ws], y=crops_all, text=text,
-            texttemplate="%{text}<br>%{z:+.0f}%", textfont=dict(size=11),
-            colorscale=[[0, "#12241c"], [0.45, "#2f6b3f"], [0.75, "#a3e635"], [1, "#fbbf24"]],
-            hovertemplate="%{y} · %{x}<br>%{text} · premium %{z:.1f}%<extra></extra>"))
-        hfig.update_layout(height=320, xaxis=dict(side="top"))
-        st.plotly_chart(hfig, config=CHART_CFG, **stretch(st.plotly_chart))
-        st.caption("Last 7-day observed averages (simulated). Premium ≠ profit — run the "
-                   "Scenario planner to net out logistics.")
-
-    sec("Market trend board", "🧭")
-    rows = []
-    for m in mkts:
-        d = clean[(clean["market"] == m) & (clean["crop"] == crop)].sort_values("date")
-        p = d["price"]
-        if len(p) < 40:
-            continue
-        last7 = p.tail(7).mean()
-        d4 = (last7 / p.iloc[-35:-28].mean() - 1) * 100
-        d52 = (last7 / p.iloc[-371:-364].mean() - 1) * 100 if len(p) > 371 else float("nan")
-        wk = p.set_axis(d["date"].tail(len(p))).resample("W-MON").mean().dropna()
-        vol = wk.pct_change().std() * np.sqrt(52) * 100
-        trend = "📈 rising" if d4 > 2 else ("📉 falling" if d4 < -2 else "➡️ flat")
-        rows.append(dict(Market=market_cfg(m)["short"], Region=market_cfg(m)["region"],
-                           **{"Latest ₹/q": round(last7), "4w Δ%": round(d4, 1),
-                              "52w Δ%": round(d52, 1) if np.isfinite(d52) else None,
-                              "Ann. vol %": round(vol, 1),
-                              "52w low": round(p.tail(364).min()), "52w high": round(p.tail(364).max()),
-                              "Avg arrivals t": round(d["arrivals"].tail(30).mean()), "Trend": trend}))
-    st.dataframe(pd.DataFrame(rows), hide_index=True, **stretch(st.dataframe))
-
-    sec("Seasonality — where the price peaks live", "🍂")
-    bm = st.selectbox("Market for seasonality", mkts or avail, key="ex_box_market",
-                      format_func=lambda m: market_cfg(m)["short"])
-    d = clean[(clean["market"] == bm) & (clean["crop"] == crop)].copy()
-    d["month"] = d["date"].dt.month
-    bfig = go.Figure(go.Box(x=d["month"], y=d["price"], marker_color=PAL["amber"],
-                            line_color=PAL["amber"], fillcolor="rgba(251,191,36,0.12)",
-                            boxmean=True, name=""))
-    bfig.update_layout(height=300, yaxis_title="₹ / quintal", showlegend=False)
-    bfig.update_xaxes(tickmode="array", tickvals=list(range(1, 13)), ticktext=MONTHS)
-    st.plotly_chart(bfig, config=CHART_CFG, **stretch(st.plotly_chart))
-    peak = int(d.groupby("month")["price"].mean().idxmax())
-    st.caption(f"Simulated {crop} prices at {market_cfg(bm)['short']} peak around "
-               f"**{MONTHS[peak - 1]}** — a natural anchor for storage-window planning.")
-
-
-# ----------------------------------------------------------------------------- UI: forecast
-def render_forecast(data: dict) -> None:
-    crop = st.session_state.sb_crop
-    sec("Model configuration", "🔧")
-    c1, c2, c3, c4, c5 = st.columns([1.5, 1.4, 1, 1, 0.8])
-    with c1:
-        st.selectbox("Model", MODEL_NAMES, index=4, key="fc_model")
-    with c2:
-        mkts = [m for m in MARKETS if m in set(data["clean"]["market"]) and not market_cfg(m)["farmgate"]]
-        st.selectbox("Market", mkts, index=0, key="fc_market",
-                   format_func=lambda m: market_cfg(m)["short"])
-    with c3:
-        st.slider("Horizon (weeks)", 4, 26, 12, key="fc_h")
-    with c4:
-        st.slider("Holdout (weeks)", 8, 20, 12, key="fc_hold")
-    with c5:
-        st.selectbox("Interval", ["80%", "90%"], key="fc_width")
-    version = st.session_state.data_version
-    with st.spinner("Fitting models & running the chronological backtest…"):
-        pipe = forecast_pipeline(version, st.session_state.fc_market, crop,
-                                 st.session_state.fc_model, st.session_state.fc_h,
-                                 st.session_state.fc_hold,
-                                 int(st.session_state.fc_width.strip("%")))
-    if pipe is None:
-        st.warning("Not enough weekly history for this market/crop (need ≥ 20 clean weeks). "
-                   "Ingest more records in Data & evidence, or pick another series.")
-        return
-    for n in pipe["notes"]:
-        st.info(n)
-    met = pipe["metrics"][pipe["chosen"]]
-    cov = pipe["coverage"]
-    st.markdown(grid([
-        kpi_card(f"Holdout MAE · {pipe['chosen'].split(' (')[0]}", fmt_inr(met["MAE"]),
-                 f"last {pipe['h']} weeks · ₹/quintal", "amber", 0),
-        kpi_card("Skill vs seasonal-naïve", fmt_pct(met["Skill"]) if np.isfinite(met["Skill"]) else "—",
-                 "positive = beats the baseline", "leaf" if met["Skill"] > 0 else "rose", 70),
-        kpi_card(f"{st.session_state.fc_width} interval coverage", f"{cov:.0f}%",
-                 "share of holdout inside the band", "sky", 140),
-        kpi_card("Next-week point estimate", fmt_inr(pipe["future"][0]),
-                 f"band {fmt_inr(pipe['lo'][0])} – {fmt_inr(pipe['hi'][0])}", "lime", 210),
-    ]), unsafe_allow_html=True)
-
-    sec("Observed history, honest backtest & forward path", "🔮")
-    s = pipe["series"]
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=s.index[:pipe["trn"]], y=s.values[:pipe["trn"]], mode="lines",
-                             name="Observed weekly (cleaned, simulated)",
-                             line=dict(color=PAL["leaf"], width=2)))
-    hd = s.index[pipe["trn"]:]
-    fig.add_vrect(x0=hd[0], x1=hd[-1], fillcolor=PAL["amber"], opacity=0.06, line_width=0)
-    fig.add_trace(go.Scatter(x=hd, y=pipe["actual"], mode="lines+markers", name="Holdout actual",
-                             line=dict(color=PAL["lime"], width=2.5), marker=dict(size=5)))
-    fig.add_trace(go.Scatter(x=hd, y=pipe["preds"][pipe["chosen"]], mode="lines",
-                             name=f"Holdout prediction · {pipe['chosen'].split(' (')[0]}",
-                             line=dict(color=PAL["sky"], width=2, dash="dot")))
-    fd = pipe["dates_future"]
-    fig.add_trace(go.Scatter(x=fd, y=pipe["hi"], mode="lines", line=dict(width=0),
-                             showlegend=False, hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=fd, y=pipe["lo"], mode="lines", line=dict(width=0),
-                             fill="tonexty", fillcolor="rgba(251,191,36,0.14)",
-                             name=f"{st.session_state.fc_width} interval (empirical residuals)"))
-    fig.add_trace(go.Scatter(x=fd, y=pipe["future"], mode="lines+markers",
-                             name=f"Forecast · {pipe['chosen'].split(' (')[0]}",
-                             line=dict(color=PAL["amber"], width=2.5, dash="dash"),
-                             marker=dict(size=5, symbol="diamond")))
-    fig.update_layout(height=430, hovermode="x unified", yaxis_title="₹ / quintal",
-                      legend=dict(orientation="h", y=1.12))
-    st.plotly_chart(fig, config=CHART_CFG, **stretch(st.plotly_chart))
-    st.caption("Solid green = observed (simulated source) · dotted blue = what the model would "
-               "have said on the holdout · dashed amber = forward forecast · shaded = uncertainty. "
-               "**Estimates only — never a guarantee of future prices or profits.**")
-
-    sec("Chronological holdout — model vs simple baselines", "🏁")
-    rows = []
-    best = min(pipe["metrics"], key=lambda k: pipe["metrics"][k]["MAE"])
-    for name, m in sorted(pipe["metrics"].items(), key=lambda kv: kv[1]["MAE"]):
-        label = ("★ " if name == best else "") + ("▸ " if name == pipe["chosen"] else "") + name
-        rows.append(dict(Model=label, **{"MAE ₹/q": round(m["MAE"], 1),
-                                         "RMSE ₹/q": round(m["RMSE"], 1),
-                                         "MAPE %": round(m["MAPE"], 1),
-                                         "Skill vs naïve %": round(m["Skill"], 1)
-                                         if np.isfinite(m["Skill"]) else None,
-                                         "Interval coverage %": round(cov, 1)
-                                         if name == pipe["chosen"] else None}))
-    bdf = pd.DataFrame(rows)
-    sty = (bdf.style.format(precision=1)
-           .map(lambda v: "color:#4ade80;font-weight:600" if isinstance(v, (int, float)) and v and v > 0
-                else ("color:#fb7185" if isinstance(v, (int, float)) and v and v < 0 else ""),
-                subset=["Skill vs naïve %"])
-           .apply(lambda r: ["font-weight:700" if str(r["Model"]).startswith("▸") or "▸" in str(r["Model"])
-                             else "" for _ in r], axis=1).hide(axis="index"))
-    st.dataframe(sty, **stretch(st.dataframe))
-    if met["Skill"] > 3:
-        st.success(f"**{pipe['chosen']}** beats the seasonal-naïve baseline by "
-                   f"**{met['Skill']:.1f}% MAE** on the last {pipe['h']} weeks. ★ = best overall.")
-    else:
-        st.warning(f"The selected model does **not** clearly beat the baselines on this holdout "
-                   f"(skill {met['Skill']:+.1f}%). Consider **{best}** — simpler is often safer.")
-
-    c1, c2 = st.columns([1, 1.2])
-    with c1:
-        rfig = go.Figure(go.Histogram(x=pipe["resid"], nbinsx=22,
-                                      marker_color=PAL["sky"], opacity=0.85))
-        rfig.update_layout(height=250, xaxis_title="calibration residuals (₹/q)",
-                           yaxis_title="count", showlegend=False)
-        st.plotly_chart(rfig, config=CHART_CFG, **stretch(st.plotly_chart))
-    with c2:
-        with st.expander("Method — how the intervals & scores are built", expanded=True):
-            st.markdown(f"""- **Split**: strictly chronological. Outer holdout = last **{pipe['h']}**
-weeks, never seen in training. Baselines: seasonal-naïve (52w), 8-week mean, 26-week drift.
-- **Ridge lag ML**: scikit-learn pipeline (StandardScaler → Ridge α=3) on lags
-1/2/3/4/8/13/26/52, rolling means 4/13/52 and a 13-week trend; recursive multi-step.
-- **Holt-Winters**: statsmodels additive, damped trend, 52-week seasonality (needs ≥ 2 cycles).
-- **Intervals**: empirical residual quantiles from an *inner* calibration split, scaled by
-√h per step. Coverage is measured on the untouched outer holdout.
-- **Metrics**: MAE, RMSE, MAPE, skill vs seasonal-naïve, interval coverage.""")
-    bundle = pd.DataFrame(dict(week_start=pipe["dates_future"].strftime("%Y-%m-%d"),
-                               point=pipe["future"].round(1), lo=pipe["lo"].round(1),
-                               hi=pipe["hi"].round(1)))
-    st.download_button("⬇ Download forecast bundle (CSV)", bundle.to_csv(index=False),
-                       file_name=f"agripulse_forecast_{crop.lower()}.csv", mime="text/csv")
-    note("🔒 Model output only. Your cost assumptions live in the Scenario planner and are "
-         "never mixed into this chart. Nothing here guarantees future prices or profits.")
+def scene_svg(v: dict, clock: float) -> str:
+    """Live SVG recreation of the smart-irrigation scene; motion is tick-driven
+    so the feed freezes exactly when the simulation is paused."""
+    ph = clock * 2 * math.pi * 0.8
+    spray = [0.45 + 0.4 * abs(math.sin(ph + i * 1.1)) for i in range(4)]
+    wifi = 0.35 + 0.6 * abs(math.sin(ph * 0.7))
+    cloud_x = (clock * 7) % 160
+    rows, leaves = [], []
+    for i in range(7):
+        x0b, x1b = -150 + i * 260, 40 + i * 260
+        x0h, x1h = 690 + i * 22, 706 + i * 22
+        rows.append(f'<polygon points="{x0b},1000 {x1b},1000 {x1h},565 {x0h},565" fill="url(#crop)"/>')
+        rows.append(f'<polygon points="{x1b},1000 {x1b+26},1000 {x1h+3},565 {x1h},565" fill="#2c1f14"/>')
+        for t in (0.18, 0.38, 0.6, 0.82):
+            y = 1000 - t * 435
+            xb = x0b + (x0h - x0b) * t + 60 * (1 - t)
+            s = 26 * (1 - t) + 6
+            leaves.append(f'<ellipse cx="{xb:.0f}" cy="{y:.0f}" rx="{s:.0f}" ry="{s*0.62:.0f}" fill="#3f9d4f"/>')
+            leaves.append(f'<ellipse cx="{xb+s*0.8:.0f}" cy="{y-s*0.3:.0f}" rx="{s*0.7:.0f}" ry="{s*0.45:.0f}" fill="#57c268"/>')
+    sprinklers = []
+    for i, (sx, sy, sc) in enumerate([(560, 850, 1.0), (700, 760, 0.8), (820, 690, 0.62), (920, 635, 0.5)]):
+        o = spray[i]
+        sprinklers.append(f"""
+        <g>
+          <rect x="{sx-5*sc:.0f}" y="{sy-70*sc:.0f}" width="{10*sc:.0f}" height="{70*sc:.0f}" rx="3" fill="#1d7fd6"/>
+          <rect x="{sx-7*sc:.0f}" y="{sy-78*sc:.0f}" width="{14*sc:.0f}" height="{10*sc:.0f}" rx="3" fill="#0d3a63"/>
+          <path d="M{sx},{sy-76*sc:.0f} q{-90*sc:.0f},{-95*sc:.0f} {-185*sc:.0f},{-25*sc:.0f}" fill="none" stroke="rgba(255,255,255,{o:.2f})" stroke-width="{4*sc:.1f}" stroke-linecap="round"/>
+          <path d="M{sx},{sy-76*sc:.0f} q{90*sc:.0f},{-95*sc:.0f} {185*sc:.0f},{-25*sc:.0f}" fill="none" stroke="rgba(220,245,255,{o*0.9:.2f})" stroke-width="{4*sc:.1f}" stroke-linecap="round"/>
+          <path d="M{sx},{sy-76*sc:.0f} q{-45*sc:.0f},{-120*sc:.0f} {-110*sc:.0f},{-70*sc:.0f}" fill="none" stroke="rgba(34,211,238,{o*0.7:.2f})" stroke-width="{2.5*sc:.1f}"/>
+          <path d="M{sx},{sy-76*sc:.0f} q{45*sc:.0f},{-120*sc:.0f} {110*sc:.0f},{-70*sc:.0f}" fill="none" stroke="rgba(34,211,238,{o*0.7:.2f})" stroke-width="{2.5*sc:.1f}"/>
+          <circle cx="{sx-150*sc:.0f}" cy="{sy-100*sc:.0f}" r="{3*sc:.1f}" fill="rgba(255,255,255,{o:.2f})"/>
+          <circle cx="{sx+150*sc:.0f}" cy="{sy-100*sc:.0f}" r="{3*sc:.1f}" fill="rgba(255,255,255,{o:.2f})"/>
+        </g>""")
+    panel_grid = "".join(f'<line x1="{75+i*52}" y1="{128-i*8.4}" x2="{118+i*52}" y2="{262-i*8.4}" stroke="#9fc4e8" stroke-width="1.4" opacity=".55"/>' for i in range(7))
+    panel_grid += "".join(f'<line x1="{78+j*14}" y1="{128+j*44}" x2="{442+j*10}" y2="{70+j*44}" stroke="#9fc4e8" stroke-width="1.2" opacity=".45"/>' for j in range(3))
+    icons = []
+    icon_defs = [
+        ("SOIL MOISTURE", v["moist"], '<path d="M0,-17 C0,-17 -13,3 -13,11 a13,13 0 0 0 26 0 C13,3 0,-17 0,-17Z" fill="none" stroke="#fff" stroke-width="3"/>'),
+        ("TEMPERATURE", v["temp"], '<rect x="-4" y="-19" width="8" height="26" rx="4" fill="none" stroke="#fff" stroke-width="3"/><circle cx="0" cy="13" r="8" fill="#fff"/>'),
+        ("WEATHER FORECAST", v["et0"], '<circle cx="9" cy="-9" r="8" fill="#fff"/><path d="M-16,8 a9,9 0 0 1 9,-9 a11,11 0 0 1 21,3 a7,7 0 0 1 -1,14 h-27 a8,8 0 0 1 -2,-8Z" fill="#fff"/>'),
+        ("CROP STATUS", v["ks"], '<path d="M0,18 V-2 M0,2 C0,-8 -8,-12 -16,-12 C-16,-2 -8,2 0,2 M0,-2 C0,-12 8,-16 16,-16 C16,-6 8,-2 0,-2" fill="none" stroke="#fff" stroke-width="3"/>'),
+        ("WATER USAGE", v["use"], '<path d="M0,-17 C0,-17 -13,3 -13,11 a13,13 0 0 0 26 0 C13,3 0,-17 0,-17Z" fill="#fff"/>'),
+    ]
+    for i, (lab, val, glyph) in enumerate(icon_defs):
+        x = 520 + i * 178
+        big = ' r="56"' if i == 2 else ' r="48"'
+        icons.append(f"""
+        <g transform="translate({x},128)">
+          <circle cx="0" cy="0"{big} fill="rgba(255,255,255,.10)" stroke="#fff" stroke-width="2.4"/>
+          <g transform="scale({'1.15' if i == 2 else '1'})">{glyph}</g>
+          <text x="0" y="{78 if i == 2 else 70}" text-anchor="middle" fill="#fff" font-size="15" font-weight="700" letter-spacing="1">{lab}</text>
+          <text x="0" y="{98 if i == 2 else 90}" text-anchor="middle" fill="#dff6ff" font-size="15" font-weight="600">{val}</text>
+          <path d="M0,{104 if i == 2 else 96} L0,150 L{880-x},210" fill="none" stroke="rgba(255,255,255,.8)" stroke-width="2" stroke-dasharray="2 7"/>
+        </g>""")
+    status_col = v["status_color"]
+    return f"""
+<svg class="scene" viewBox="0 0 1500 1000" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Live smart irrigation field scene">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f8fe0"/><stop offset=".55" stop-color="#7ec4f2"/><stop offset="1" stop-color="#d8f0fd"/>
+    </linearGradient>
+    <linearGradient id="soil" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6b4a2c"/><stop offset="1" stop-color="#33220f"/>
+    </linearGradient>
+    <linearGradient id="crop" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#2f7a3c"/><stop offset="1" stop-color="#79c96f"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#12365e"/><stop offset="1" stop-color="#1d5c96"/>
+    </linearGradient>
+    <radialGradient id="sun" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="rgba(255,250,220,.95)"/><stop offset="1" stop-color="rgba(255,250,220,0)"/>
+    </radialGradient>
+  </defs>
+  <rect width="1500" height="570" fill="url(#sky)"/>
+  <circle cx="1230" cy="120" r="150" fill="url(#sun)"/>
+  <g fill="rgba(255,255,255,.85)">
+    <ellipse cx="{180+cloud_x:.0f}" cy="120" rx="90" ry="26"/><ellipse cx="{250+cloud_x:.0f}" cy="105" rx="60" ry="20"/>
+    <ellipse cx="{1050-cloud_x:.0f}" cy="70" rx="80" ry="22"/><ellipse cx="{1320+cloud_x*0.4:.0f}" cy="230" rx="70" ry="18"/>
+  </g>
+  <path d="M0,470 L260,360 L470,455 L720,340 L980,460 L1230,370 L1500,465 L1500,570 L0,570 Z" fill="#5f8fb4" opacity=".75"/>
+  <path d="M0,505 L200,430 L430,505 L700,420 L950,505 L1200,440 L1500,510 L1500,570 L0,570 Z" fill="#3f6f92" opacity=".8"/>
+  <rect y="540" width="1500" height="40" fill="#2f6b3a"/>
+  <g fill="#245229">{''.join(f'<ellipse cx="{x}" cy="548" rx="34" ry="18"/>' for x in range(30, 1500, 95))}</g>
+  <rect y="565" width="1500" height="435" fill="url(#soil)"/>
+  {''.join(rows)}
+  {''.join(leaves)}
+  <path d="M540,1000 L905,570" stroke="#101820" stroke-width="7" opacity=".8"/>
+  {''.join(sprinklers)}
+  <g>
+    <rect x="212" y="255" width="26" height="600" rx="6" fill="#8a949c"/>
+    <rect x="206" y="250" width="38" height="14" rx="4" fill="#6d777f"/>
+    <polygon points="60,120 440,58 478,205 96,272" fill="url(#panel)" stroke="#dfe8ee" stroke-width="7"/>
+    {panel_grid}
+    <rect x="148" y="430" width="185" height="158" rx="12" fill="#f2f5f4" stroke="#c8d2d0" stroke-width="3"/>
+    <rect x="163" y="446" width="155" height="126" rx="8" fill="#ffffff"/>
+    <path d="M240,470 c0,-14 10,-20 22,-20 c0,14 -10,20 -22,20 M240,470 c0,-10 -8,-15 -17,-15 c0,10 8,15 17,15 M240,470 v10" fill="none" stroke="#2e8b46" stroke-width="3.4"/>
+    <text x="240" y="505" text-anchor="middle" fill="#1f7a38" font-size="19" font-weight="800">ACEQUIA</text>
+    <text x="240" y="527" text-anchor="middle" fill="#1f7a38" font-size="16" font-weight="800">WATER</text>
+    <text x="240" y="549" text-anchor="middle" fill="#1f7a38" font-size="16" font-weight="800">INTELLIGENCE</text>
+    <line x1="322" y1="430" x2="322" y2="330" stroke="#20262b" stroke-width="5"/>
+    <circle cx="322" cy="326" r="5" fill="#20262b"/>
+    <path d="M180,588 q-30,120 -60,220 M225,588 q-10,130 -30,230 M270,588 q20,120 10,225" fill="none" stroke="#14181c" stroke-width="6"/>
+  </g>
+  <g>
+    <rect x="404" y="792" width="46" height="52" rx="8" fill="#f2f5f4" stroke="#c8d2d0" stroke-width="2.5"/>
+    <rect x="418" y="742" width="12" height="52" rx="4" fill="#20262b"/>
+    <path d="M406,844 l-6,52 M427,844 l0,56 M448,844 l6,50" stroke="#3a4148" stroke-width="6"/>
+    <g stroke="#fff" fill="none" stroke-width="3.4" opacity="{wifi:.2f}">
+      <path d="M410,724 a20,20 0 0 1 34,0"/><path d="M403,712 a30,30 0 0 1 48,0"/><path d="M396,700 a40,40 0 0 1 62,0"/>
+    </g>
+    <circle cx="427" cy="730" r="4" fill="#fff" opacity="{wifi:.2f}"/>
+  </g>
+  <g transform="translate(880,330)" opacity="{wifi:.2f}">
+    <path d="M-26,0 a36,36 0 0 1 52,0 M-17,12 a24,24 0 0 1 34,0 M-8,24 a12,12 0 0 1 16,0" fill="none" stroke="#fff" stroke-width="4"/>
+    <circle cx="0" cy="36" r="5" fill="#fff"/>
+  </g>
+  {''.join(icons)}
+  <g transform="translate(1085,330) rotate(3)">
+    <ellipse cx="150" cy="620" rx="170" ry="26" fill="rgba(0,0,0,.35)"/>
+    <rect x="0" y="0" width="300" height="610" rx="38" fill="#101418" stroke="#2c343c" stroke-width="4"/>
+    <rect x="12" y="14" width="276" height="582" rx="26" fill="#f4f7f5"/>
+    <rect x="12" y="14" width="276" height="64" rx="26" fill="#1f6b35"/>
+    <rect x="12" y="52" width="276" height="26" fill="#1f6b35"/>
+    <text x="150" y="55" text-anchor="middle" fill="#fff" font-size="17" font-weight="800" letter-spacing="1">ACEQUIA IRRIGATION</text>
+    <text x="34" y="52" fill="#fff" font-size="18">≡</text><text x="262" y="52" fill="#fff" font-size="16">🔔</text>
+    <g font-family="Segoe UI, sans-serif">
+      <rect x="24" y="94" width="122" height="112" rx="12" fill="#fff" stroke="#e2e8e4"/>
+      <text x="36" y="118" fill="#5a6b60" font-size="11" font-weight="700">SOIL MOISTURE</text>
+      <text x="36" y="156" fill="#173226" font-size="26" font-weight="800">{v["moist"]}</text>
+      <text x="36" y="182" fill="{v["moist_col"]}" font-size="13" font-weight="700">{v["moist_state"]}</text>
+      <rect x="154" y="94" width="122" height="112" rx="12" fill="#fff" stroke="#e2e8e4"/>
+      <text x="166" y="118" fill="#5a6b60" font-size="11" font-weight="700">TEMPERATURE</text>
+      <text x="166" y="156" fill="#173226" font-size="26" font-weight="800">{v["temp"]}</text>
+      <text x="166" y="182" fill="{v["temp_col"]}" font-size="13" font-weight="700">{v["temp_state"]}</text>
+      <rect x="24" y="216" width="122" height="112" rx="12" fill="#fff" stroke="#e2e8e4"/>
+      <text x="36" y="240" fill="#5a6b60" font-size="11" font-weight="700">WEATHER</text>
+      <text x="36" y="278" fill="#173226" font-size="22" font-weight="800">{v["et0"]}</text>
+      <text x="36" y="304" fill="#5a6b60" font-size="12" font-weight="600">{v["weather_note"]}</text>
+      <rect x="154" y="216" width="122" height="112" rx="12" fill="#fff" stroke="#e2e8e4"/>
+      <text x="166" y="240" fill="#5a6b60" font-size="11" font-weight="700">WATER USAGE</text>
+      <text x="166" y="278" fill="#173226" font-size="22" font-weight="800">{v["use"]}</text>
+      <text x="166" y="304" fill="#5a6b60" font-size="12" font-weight="600">today · allocated</text>
+      <rect x="24" y="338" width="252" height="130" rx="12" fill="#fff" stroke="#e2e8e4"/>
+      <text x="36" y="362" fill="#5a6b60" font-size="11" font-weight="700">IRRIGATION STATUS</text>
+      <circle cx="46" cy="392" r="12" fill="{status_col}"/>
+      <text x="46" y="397" text-anchor="middle" fill="#fff" font-size="13" font-weight="800">{v["status_icon"]}</text>
+      <text x="66" y="398" fill="#173226" font-size="16" font-weight="800">{v["status"]}</text>
+      <text x="36" y="428" fill="#5a6b60" font-size="12" font-weight="600">Next irrigation</text>
+      <text x="36" y="448" fill="#173226" font-size="14" font-weight="700">{v["window"]}</text>
+      <rect x="24" y="486" width="252" height="52" rx="12" fill="#2e8b46"/>
+      <text x="150" y="518" text-anchor="middle" fill="#fff" font-size="15" font-weight="800" letter-spacing="1">MANUAL IRRIGATION</text>
+      <text x="150" y="566" text-anchor="middle" fill="#8a978e" font-size="10" font-weight="600">SIMULATED FEED · HUMAN APPROVAL REQUIRED</text>
+    </g>
+  </g>
+</svg>"""
 
 
-# ----------------------------------------------------------------------------- UI: scenario
-def render_scenario(data: dict, ctx: dict) -> None:
-    clean, crop = data["clean"], ctx["crop"]
-    cc = crop_cfg(crop)
-    version = st.session_state.data_version
-    sec("Harvest decision workbench — your assumptions (editable, live)", "🧮")
-    st.caption(f"{cc['emoji']} **{crop}** · {ctx['qty']} q · grade {ctx['grade']} · harvest "
-               f"{pd.Timestamp(ctx['hdate']).strftime('%d %b %Y')} · stored-price paths use the "
-               "Forecast Lab model & interval settings. Assumptions never alter observed data.")
-    a1, a2, a3 = st.columns(3)
-    with a1:
-        with st.container(border=True):
-            st.markdown("**🚚 Transport & handling**")
-            st.number_input("Fuel + wear (₹/km, round trip charged)", 5.0, 200.0, 42.0, 1.0, key="sc_fuel")
-            st.number_input("Tolls & permits (₹/km)", 0.0, 10.0, 1.6, 0.1, key="sc_toll")
-            st.number_input("Truck capacity (quintals)", 10, 300, 90, 5, key="sc_cap")
-            st.number_input("Loading / unloading labour (₹/q)", 0.0, 100.0, 14.0, 1.0, key="sc_labor")
-            st.number_input("Packaging / crates (₹/q)", 0.0, 150.0, 22.0, 1.0, key="sc_pack")
-    with a2:
-        with st.container(border=True):
-            st.markdown(f"**📦 Storage & market fees** · suggested: {cc['mode']}")
-            st.slider("Storage window (days)", 0, 90, 21, 1, key="sc_days")
-            st.number_input("Storage rent (₹/q/day)", 0.0, 10.0, float(cc["rent"]), 0.05, key="sc_rent")
-            st.number_input("Shrinkage / spoilage (% per week)", 0.0, 25.0, float(cc["shrink"]), 0.1, key="sc_shrink")
-            st.number_input("Commission (%)", 0.0, 15.0, 5.0, 0.5, key="sc_comm")
-            st.number_input("Mandi handling (₹/q)", 0.0, 100.0, 18.0, 1.0, key="sc_hand")
-            st.number_input("Finance cost (APR % on stock value)", 0.0, 36.0, 12.0, 0.5, key="sc_apr")
-    with a3:
-        with st.container(border=True):
-            st.markdown("**🎯 Prices & destinations**")
-            st.number_input("Farmgate offer today (₹/q)", 100.0, 20000.0,
-                            float(round(latest_price(clean, FG, crop, 3))), 10.0, key="sc_offer")
-            st.selectbox("Future-price assumption", ["Base (model)", "Bullish +15%",
-                                                     "Bearish −15%", "Custom…"], key="sc_assum")
-            if st.session_state.sc_assum == "Custom…":
-                st.slider("Custom price shift (%)", -40, 40, 0, 1, key="sc_custom")
-            targets = [m for m in ["Pune Gultekdi", "Mumbai Vashi", "Delhi Azadpur"]
-                       if m in set(clean["market"])]
-            st.selectbox("Store-then-transport target", targets,
-                         index=min(1, len(targets) - 1), key="sc_target",
-                         format_func=lambda m: f"{market_cfg(m)['short']} · {market_cfg(m)['km']} km")
-            st.button("↺ Reset assumptions to crop defaults", on_click=cb_reset_costs,
-                      **stretch(st.button))
-    mult = {"Base (model)": 1.0, "Bullish +15%": 1.15, "Bearish −15%": 0.85,
-            "Custom…": 1 + st.session_state.get("sc_custom", 0) / 100}[st.session_state.sc_assum]
-    a = dict(qty=float(ctx["qty"]), fuel=st.session_state.sc_fuel, toll=st.session_state.sc_toll,
-             cap=float(st.session_state.sc_cap), labor=st.session_state.sc_labor,
-             pack=st.session_state.sc_pack, comm=st.session_state.sc_comm,
-             hand=st.session_state.sc_hand, days=int(st.session_state.sc_days),
-             rent=st.session_state.sc_rent, shrink=st.session_state.sc_shrink,
-             apr=st.session_state.sc_apr, offer=st.session_state.sc_offer,
-             target=st.session_state.sc_target, mult=mult,
-             assum_label=st.session_state.sc_assum if st.session_state.sc_assum != "Custom…"
-             else f"Custom {st.session_state.get('sc_custom', 0):+d}%", custom=st.session_state.get("sc_custom", 0))
-    with st.spinner("Pricing seven selling scenarios…"):
-        rows, notes = build_scenarios(data, ctx, a, version)
-    for n in notes:
-        st.info(n)
-    rows.sort(key=lambda r: r["base"]["net"], reverse=True)
-    best = rows[0]
+def field_status(run, d, f, active, fp):
+    A = run["strats"][active]
+    auto_key = (fp, active, d, FIELDS[f]["code"])
+    man_key = (fp, "MANUAL", d, FIELDS[f]["code"])
+    dec_a = st.session_state.decisions.get(auto_key)
+    dec_m = st.session_state.decisions.get(man_key)
+    window = f"Tonight {ZONES[ZF[f]]['window']}"
+    if (dec_a and dec_a["decision"] == "APPROVED") or (dec_m and dec_m["decision"] == "APPROVED"):
+        return "System Active", OK, "✓", window
+    has_manual = any(m["fp"] == fp and m["day"] == d and m["f"] == f for m in st.session_state.manual_orders)
+    if has_manual and not (dec_m and dec_m["decision"] == "REJECTED"):
+        return "Awaiting approval", SOIL, "…", "On human approval"
+    if float(A["alloc"][f, d]) > 50:
+        if st.session_state.sb_autonomy.startswith("Supervised"):
+            return "Awaiting approval", SOIL, "…", window
+        return "Plan staged (advisory)", WATER, "≡", window
+    return "Deficit mode", DANGER, "!", "No water today"
 
-    sec("Scenario ranking — expected net revenue", "🏆")
-    medals = ["🥇", "🥈", "🥉"] + ["·"] * 10
-    trows = []
-    for i, r in enumerate(rows):
-        sp, b = r["spec"], r["base"]
-        trows.append(dict(Rank=medals[i], Scenario=f"{sp['icon']} {sp['name']}",
-                          **{"Price basis": sp["basis"], "Price ₹/q": round(sp["price"]),
-                             "Saleable q": round(b["saleable"], 1),
-                             "All costs ₹": round(b["gross"] - b["net"]),
-                             "Net ₹": round(b["net"]), "Net ₹/q": round(b["per_q"]),
-                             "Δ vs farmgate ₹": round(r["delta"]),
-                             "Risk band ₹ (low–high)": f"{fmt_inr(r['lo_net'])} – {fmt_inr(r['hi_net'])}"}))
-    tdf = pd.DataFrame(trows)
-    nets = tdf["Net ₹"].astype(float)
-    nmin, nmax = nets.min(), nets.max()
 
-    def net_bg(v: float) -> str:
-        if nmax == nmin:
-            return ""
-        t = (v - nmin) / (nmax - nmin)
-        return (f"background-color:rgba(74,222,128,{0.06 + 0.30 * t:.2f})" if v >= 0
-                else f"background-color:rgba(248,113,113,{0.10 + 0.25 * (1 - t):.2f})")
-
-    sty = (tdf.style.format({"Price ₹/q": "{:,.0f}", "Saleable q": "{:.1f}",
-                             "All costs ₹": "{:,.0f}", "Net ₹": "{:,.0f}",
-                             "Net ₹/q": "{:,.0f}", "Δ vs farmgate ₹": "{:+,.0f}"})
-           .map(net_bg, subset=["Net ₹"])
-           .map(lambda v: "color:#4ade80" if v > 0 else ("color:#fb7185" if v < 0 else ""),
-                subset=["Δ vs farmgate ₹"])
-           .apply(lambda r: ["font-weight:700" if r["Rank"] == "🥇" else "" for _ in r], axis=1)
-           .hide(axis="index"))
-    st.dataframe(sty, **stretch(st.dataframe))
-    st.caption("Risk bands: stored scenarios use the forecast interval × your assumption; "
-               "immediate scenarios use ±1σ of the last 14 observed daily prices. "
-               "Bands describe price variability only — not logistics or counterparty risk.")
-
-    sp, b = best["spec"], best["base"]
-    be_line = ""
-    stored = [r for r in rows if r["spec"]["days"] > 0 and r.get("breakeven")]
-    if stored:
-        s0 = stored[0]
-        uplift = (s0["breakeven"] / s0["spec"]["price"] - 1) * 100
-        be_line = (f"<div style='margin-top:8px;color:#c4d4bd;font-size:13px'>📐 Storage only pays "
-                   f"if the realised price reaches <b style='color:#fbbf24'>{fmt_inr(s0['breakeven'])}/q</b> "
-                   f"({uplift:+.0f}% vs its expected price) to beat <i>{esc(s0['be_ref'])}</i>.</div>")
-    st.markdown(f'''<div class="ap-best">
-      <div class="ap-k-label">Highest expected net under your current assumptions</div>
-      <h2>{sp["icon"]} {esc(sp["name"])}</h2>
-      <span class="big">{fmt_inr(b["net"])}</span>
-      <span style="color:#9db3a4;font-size:14px"> · {fmt_inr(b["per_q"])}/quintal ·
-      range {fmt_inr(best["lo_net"])} – {fmt_inr(best["hi_net"])}</span>{be_line}
-      <ul><li>Modeled comparison on <b>simulated</b> data — <b>not a price or profit guarantee</b>.</li>
-      <li>Confirm live mandi quotes, transporter rates and storage availability before committing.</li>
-      <li>Re-run under the bearish assumption to stress the decision.</li></ul></div>''',
+def render_fieldcam(run, d, active):
+    cfg, fp, A, w = run["cfg"], run["fp"], run["strats"][active], run["weather"]
+    scene = field_scene()
+    section_title("🎥", "Live Field Camera",
+                  "The district's solar-powered smart-irrigation node, streamed with live synthetic telemetry. "
+                  "The feed is graded by the active scenario and <b>freezes exactly when you pause the simulation</b>. "
+                  "Save the photo as <code>farm_scene.jpg</code> beside app.py to use it as the camera feed.")
+    c1, c2, c3, c4, c5 = st.columns([2, 2.2, 1.6, 1.2, 1.2])
+    code = c1.selectbox("📷 Camera target field", [f["code"] for f in FIELDS], key="cam_field")
+    grade = c2.selectbox("🎨 Color grade", ["Auto (scenario-linked)", "Daylight", "Drought", "Night ops", "Thermal stress"], key="cam_grade")
+    zoom = c3.slider("🔍 Zoom", 1.0, 1.8, step=0.05, key="cam_zoom")
+    hud_on = c4.toggle("Telemetry HUD", key="cam_hud")
+    scan_on = c5.toggle("Scan sweep", key="cam_scan")
+    f = next(j for j, fld in enumerate(FIELDS) if fld["code"] == code)
+    fld = FIELDS[f]
+    fc, wp = SOILS[fld["soil"]]
+    moist = (wp + (fc - wp) * (1 - float(A["dr"][f, d]) / run["taw"][f])) * 100
+    ks = float(A["ks"][f, d])
+    moist_state = "Optimal" if float(A["dr"][f, d]) <= run["raw"][f] else ("Low" if ks >= 0.5 else "Critical")
+    moist_col = OK if moist_state == "Optimal" else (SOIL if moist_state == "Low" else DANGER)
+    temp = float(w.tmax[d]); et0 = float(w.et0[d])
+    temp_state = "Heatwave" if cfg.heat > 0 and 8 <= d + 1 <= 21 else "Normal"
+    status, scol, sicon, window = field_status(run, d, f, active, fp)
+    use = float(A["alloc"][f, d])
+    vals = dict(moist=f"{moist:.1f}%", temp=f"{temp:.0f}°C", et0=f"ET₀ {et0:.1f}",
+                ks=f"Ks {ks:.2f}", use=f"{use:,.0f} m³",
+                moist_col=moist_col, moist_state=moist_state,
+                temp_col=DANGER if temp_state == "Heatwave" else OK, temp_state=temp_state,
+                weather_note=f"+{cfg.heat:.0f}% heat" if cfg.heat else "seasonal",
+                status=status, status_color=scol, status_icon=sicon, window=window)
+    filt, tint, grade_label = scene_grade(cfg, run, d, grade)
+    paused = not st.session_state.playing
+    complete = st.session_state.clock >= cfg.horizon
+    if paused and not complete:
+        filt += " grayscale(.35) brightness(.88)"
+    clock = st.session_state.clock
+    scan_top = (clock * 31) % 100
+    sig_h = [4 + int(3 * abs(math.sin(clock * 2 + i))) + i * 2 for i in range(4)]
+    sig = "".join(f'<i style="height:{h}px"></i>' for h in sig_h)
+    feed_badge = ('<span class="cam-chip" style="border-color:#a3e635;color:#a3e635">🏁 SEASON COMPLETE</span>' if complete else
+                  '<span class="cam-chip" style="border-color:#f59e0b;color:#f59e0b">⏸ FEED PAUSED</span>' if paused else
+                  '<span class="cam-chip"><span class="live-dot"></span> LIVE · 1.2 fps</span>')
+    day_date = (START_DATE + timedelta(days=d)).strftime("%b %d")
+    st.markdown(
+        f"<style>.st-key-cam_frame img,.st-key-cam_frame svg.scene{{filter:{filt};transform:scale({zoom:.2f});}}</style>",
         unsafe_allow_html=True)
-
-    c1, c2 = st.columns(2)
-    with c1:
-        sec("Where the money goes — net waterfall", "💧")
-        names = [f"{r['spec']['icon']} {r['spec']['name']}" for r in rows]
-        pick = st.selectbox("Inspect scenario", names, index=0, key="sc_wf_pick")
-        r = rows[names.index(pick)]
-        bb = r["base"]
-        wf = go.Figure(go.Waterfall(
-            x=["Gross", "Commission", "Transport", "Packaging", "Handling", "Storage", "Finance", "Net"],
-            y=[bb["gross"], -bb["comm"], -bb["transport"], -bb["pack"], -bb["hand"],
-               -bb["stor"], -bb["fin"], 0],
-            measure=["absolute"] + ["relative"] * 6 + ["total"],
-            text=[fmt_inr(v) for v in [bb["gross"], -bb["comm"], -bb["transport"], -bb["pack"],
-                                       -bb["hand"], -bb["stor"], -bb["fin"], bb["net"]]],
-            textposition="outside", textfont=dict(size=10),
-            increasing=dict(marker=dict(color=PAL["leaf"])),
-            decreasing=dict(marker=dict(color=PAL["rose"])),
-            totals=dict(marker=dict(color=PAL["lime"])),
-            connector=dict(line=dict(color="#3c5a45", width=1))))
-        wf.update_layout(height=380, yaxis_title="₹", showlegend=False)
-        st.plotly_chart(wf, config=CHART_CFG, **stretch(st.plotly_chart))
-        st.caption(f"{bb['trips']} truck trip(s) · {bb['saleable']:.1f} q saleable of "
-                   f"{a['qty']:.0f} q after shrinkage.")
-    with c2:
-        sec("Sensitivity — what could flip the decision", "🌪")
-        fac = sensitivity(best, a)
-        fac.sort(key=lambda f: max(abs(f[1]), abs(f[2])))
-        tfig = go.Figure()
-        tfig.add_trace(go.Bar(y=[f[0] for f in fac], x=[f[1] for f in fac], orientation="h",
-                              name="Downside input", marker_color=PAL["rose"], opacity=0.9,
-                              text=[fmt_inr(f[1]) for f in fac], textposition="outside"))
-        tfig.add_trace(go.Bar(y=[f[0] for f in fac], x=[f[2] for f in fac], orientation="h",
-                              name="Upside input", marker_color=PAL["leaf"], opacity=0.9,
-                              text=[fmt_inr(f[2]) for f in fac], textposition="outside"))
-        tfig.update_layout(height=380, barmode="relative", xaxis_title="Δ net vs best scenario (₹)",
-                           legend=dict(orientation="h", y=1.14))
-        st.plotly_chart(tfig, config=CHART_CFG, **stretch(st.plotly_chart))
-        st.caption("One factor moved at a time; price paths held at base for cost factors. "
-                   "Wide bars = the decision is fragile to that input.")
-
-    sec("Save, reload & export the plan", "📤")
-    payload = dict(ctx=dict(crop=crop, qty=a["qty"], grade=ctx["grade"]),
-                   a={k: (float(v) if isinstance(v, (int, float)) else v) for k, v in a.items()},
-                   rows=[dict(name=r["spec"]["name"], net=round(r["base"]["net"]),
-                              per_q=round(r["base"]["per_q"])) for r in rows],
-                   best=best["spec"]["name"], model=st.session_state.get("fc_model", ""),
-                   ts=datetime.now().isoformat(timespec="seconds"))
-    st.session_state.last_payload = payload
-    e1, e2, e3 = st.columns([1.6, 1, 1])
-    with e1:
-        st.text_input("Snapshot name", value=f"{crop} plan · {datetime.now().strftime('%d %b %H:%M')}",
-                      key="snap_name")
-    with e2:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        st.button("💾 Save snapshot", on_click=cb_save_snap, type="primary", **stretch(st.button))
-    with e3:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        csv = pd.DataFrame([dict(scenario=r["spec"]["name"], price_basis=r["spec"]["basis"],
-                                 price=round(r["spec"]["price"], 1),
-                                 saleable_q=round(r["base"]["saleable"], 2),
-                                 costs=round(r["base"]["gross"] - r["base"]["net"]),
-                                 net=round(r["base"]["net"]), net_per_q=round(r["base"]["per_q"]),
-                                 delta_vs_farmgate=round(r["delta"]),
-                                 risk_low=round(r["lo_net"]), risk_high=round(r["hi_net"]))
-                            for r in rows]).to_csv(index=False)
-        st.download_button("⬇ Scenarios CSV", csv, file_name="agripulse_scenarios.csv",
-                           mime="text/csv", **stretch(st.download_button))
-    report = report_md(data, ctx, a, rows, best, stored)
-    st.download_button("⬇ Full decision report (Markdown) — inputs, evidence, metrics, caveats",
-                       report, file_name="agripulse_decision_report.md", mime="text/markdown")
-    snaps = db_df("SELECT * FROM scenarios ORDER BY id DESC LIMIT 8")
-    if len(snaps):
-        st.markdown("**Saved snapshots**")
-        for r in snaps.itertuples():
-            p = json.loads(r.payload)
-            c1, c2, c3, c4 = st.columns([3, 1.6, 0.8, 0.6])
-            c1.caption(f"💾 {r.name} · {r.created_at[:16].replace('T', ' ')}")
-            c2.caption(f"best: {p['best'][:26]}… · {fmt_inr(p['rows'][0]['net'])}")
-            c3.button("Load", key=f"ld_{r.id}", on_click=cb_load_snap, args=(r.id,))
-            c4.button("🗑", key=f"dl_{r.id}", on_click=cb_del_snap, args=(r.id,))
-    note("🔒 Assumptions are yours; observed prices and model output stay untouched. "
-         "This workbench compares scenarios — it never guarantees prices or profits.")
-
-
-def report_md(data: dict, ctx: dict, a: dict, rows: list, best: dict, stored: list) -> str:
-    rep = data["report"]
-    versions = env_versions()
-    fp = data_fingerprint(data["clean"])
-    adf = pd.DataFrame([dict(Assumption=k, Value=v) for k, v in a.items()])
-    rdf = pd.DataFrame([dict(Scenario=r["spec"]["name"], Basis=r["spec"]["basis"],
-                             Price=round(r["spec"]["price"]), Net=round(r["base"]["net"]),
-                             PerQ=round(r["base"]["per_q"]),
-                             Risk=f"{round(r['lo_net'])}–{round(r['hi_net'])}") for r in rows])
-    be = ""
-    if stored:
-        s0 = stored[0]
-        be = (f"\n## Break-even\nStorage beats *{s0['be_ref']}* only at ≥ "
-              f"**{fmt_inr(s0['breakeven'])}/q**.\n")
-    return f"""# AgriPulse — Harvest Decision Report
-Generated: {datetime.now().isoformat(timespec='seconds')}
-**SIMULATED DATA. No guarantee of future market prices or profits.**
-
-## Context
-- Crop: {ctx['crop']} · Quantity: {a['qty']:.0f} quintals · Grade: {ctx['grade']}
-- Farm: Nashik Rural, Maharashtra · Harvest: {pd.Timestamp(ctx['hdate']).strftime('%Y-%m-%d')}
-- Forecast model: {st.session_state.get('fc_model', '')} · assumption: {a['assum_label']}
-
-## Reproducibility
-- Seed: {meta_get('seed')} · data fingerprint (md5): `{fp}`
-- Cleaning: {rep}
-- Environment: {json.dumps(versions)}
-
-## Your assumptions (kept separate from observed data & model output)
-{md_table(adf)}
-
-## Scenario ranking (expected net, ₹)
-{md_table(rdf)}
-{be}
-## Recommendation (cautious)
-Under the current assumptions, **{best['spec']['name']}** shows the highest expected net
-({fmt_inr(best['base']['net'])}; range {fmt_inr(best['lo_net'])} – {fmt_inr(best['hi_net'])}).
-This is a modeled comparison on simulated data. Verify live mandi quotations, transporter
-rates, storage capacity and buyer reliability before acting. Re-run under the bearish
-assumption to stress the decision.
-
-## Evidence
-Every observation carries obs_id, source_id, kind, quality flag and ingestion timestamp in
-the local SQLite ledger; sources register name, type, license, URL and retrieval time.
-"""
-
-
-# ----------------------------------------------------------------------------- UI: data & evidence
-def render_data(data: dict) -> None:
-    clean = data["clean"]
-    sec("1 · Import price records — permitted public exports & user uploads", "📥")
-    st.info("Offline demo: network fetch is disabled. Download a **permitted** public export "
-            "(e.g., Agmarknet / USDA AMS) as CSV and upload it here — every file is SHA-256 "
-            "fingerprinted and registered in the evidence ledger with its license.")
-    template = ("date,market,crop,price_inr_quintal,arrivals_tonnes,grade,source_name,license,url\n"
-                "2026-12-10,Nashik APMC,Tomato,1620,410,FAQ,Agmarknet export (example),"
-                "Government Open Data License — India,https://agmarknet.gov.in\n"
-                "2026-12-11,Nashik APMC,Tomato,1685,395,FAQ,Agmarknet export (example),"
-                "Government Open Data License — India,https://agmarknet.gov.in\n"
-                "2026-12-12,Mumbai Vashi,Tomato,1890,760,A,Agmarknet export (example),"
-                "Government Open Data License — India,https://agmarknet.gov.in\n")
-    st.download_button("⬇ CSV template (required: date, market, crop, price_inr_quintal)",
-                       template, file_name="agripulse_template.csv", mime="text/csv")
-    up = st.file_uploader("Upload price records CSV", type=["csv"], key="up_file")
-    if up is not None:
-        pack = parse_upload(up)
-        st.session_state.upload_pack = pack
-        if pack["error"]:
-            st.error(pack["error"])
+    with st.container(key="cam_frame"):
+        if scene["kind"] == "photo":
+            st.image(scene["bytes"], use_container_width=True)
         else:
-            s = pack["stats"]
-            st.markdown(grid([
-                kpi_card("Rows in file", f"{s['rows']:,}", esc(pack["filename"])[:28], "sky", 0),
-                kpi_card("Rejected", f"{s['rejected']:,}", "bad date / price / keys", "rose", 60),
-                kpi_card("Already in ledger", f"{s['duplicates']:,}", "exact duplicates skipped", "amber", 120),
-                kpi_card("Ready to ingest", f"{s['accepted']:,}", f"sha256:{pack['hash']}", "lime", 180),
-            ]), unsafe_allow_html=True)
-            st.dataframe(pack["preview"], hide_index=True, height=200, **stretch(st.dataframe))
-            already = meta_get("last_upload_hash") == pack["hash"]
-            st.button("📥 Already ingested ✓" if already else f"📥 Ingest {s['accepted']} valid rows",
-                      on_click=cb_ingest, disabled=already or s["accepted"] == 0,
-                      type="primary", **stretch(st.button))
+            html(scene_svg(vals, clock))
+        top = (f'<div class="cam-hud-top"><div style="display:flex;gap:8px;flex-wrap:wrap">'
+               f'{feed_badge}<span class="cam-chip">CAM-07 · {code} {fld["name"]}</span>'
+               f'<span class="cam-chip">Day {d+1} · {day_date} · {ZONES[ZF[f]]["name"]}</span></div>'
+               f'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+               f'<span class="cam-chip"><span class="sig">{sig}</span> LoRa link</span>'
+               f'<span class="cam-chip" style="color:#9db8a6">🧪 SYNTHETIC FEED · {grade_label}</span></div></div>')
+        cards = ""
+        if hud_on:
+            cards = (f'<div class="cam-hud-bottom"><div class="cam-cards">'
+                     f'<div class="cam-card"><div class="l">SOIL MOISTURE</div><div class="v">{moist:.1f}%</div>'
+                     f'<div class="s" style="color:{moist_col}">{moist_state} · vol.</div></div>'
+                     f'<div class="cam-card"><div class="l">TEMPERATURE</div><div class="v">{temp:.0f}°C</div>'
+                     f'<div class="s" style="color:{vals["temp_col"]}">{temp_state}</div></div>'
+                     f'<div class="cam-card"><div class="l">WEATHER / ET₀</div><div class="v">{et0:.1f} mm</div>'
+                     f'<div class="s" style="color:#9db8a6">rain {float(w.rain[d]):.1f} mm today</div></div>'
+                     f'<div class="cam-card"><div class="l">WATER USAGE</div><div class="v">{use:,.0f} m³</div>'
+                     f'<div class="s" style="color:#9db8a6">≈ {use*1000:,.0f} L · {fld["method"]}</div></div>'
+                     f'<div class="cam-card"><div class="l">IRRIGATION STATUS</div>'
+                     f'<div class="v" style="color:{scol};font-size:.95rem">{sicon} {status}</div>'
+                     f'<div class="s" style="color:#9db8a6">{window}</div></div>'
+                     f'</div></div>')
+        scan = f'<div class="cam-scan" style="top:{scan_top:.0f}%"></div>' if scan_on else ""
+        tint_div = f'<div class="cam-tint" style="background:{tint}"></div>' if tint != "transparent" else ""
+        corners = ('<span class="cam-corner" style="top:10px;left:10px;border-right:none;border-bottom:none"></span>'
+                   '<span class="cam-corner" style="top:10px;right:10px;border-left:none;border-bottom:none"></span>'
+                   '<span class="cam-corner" style="bottom:10px;left:10px;border-right:none;border-top:none"></span>'
+                   '<span class="cam-corner" style="bottom:10px;right:10px;border-left:none;border-top:none"></span>')
+        html(top + tint_div + scan + corners + cards)
+    st.caption(f"Feed source: {scene['source']} · grade: {grade_label} · the phone, sensors and sprinklers above mirror the live model state.")
+    evs = [e for e in run["events"][active] if e["day"] <= d][-6:]
+    items = "".join(f'<span class="ticker-item">Day {e["day"]+1} · <b>{e["title"]}</b> — {e["detail"]}</span>' for e in evs) or \
+        '<span class="ticker-item"><b>Telemetry link established</b> — awaiting events</span>'
+    shift = (clock * 2.2) % 50
+    html(f'<div class="ticker"><div class="ticker-track" style="transform:translateX(-{shift:.1f}%)">{items}{items}</div></div>')
+    m1, m2, m3 = st.columns([2, 2, 2.4])
+    vol = m1.slider("📲 Manual irrigation volume (m³)", 100, 3000, step=50, key="man_vol")
+    req = m2.button("📲 Request manual irrigation", type="primary", key="man_req", use_container_width=True)
+    jump = m3.button("🤖 Open approval queue →", key="man_jump", use_container_width=True)
+    if req:
+        dup = any(m["fp"] == fp and m["day"] == d and m["f"] == f and
+                  not st.session_state.decisions.get((fp, "MANUAL", d, code)) for m in st.session_state.manual_orders)
+        if dup:
+            st.toast("A manual request for this field/day is already awaiting approval", icon="⏳")
+        else:
+            st.session_state.manual_orders.append(dict(
+                fp=fp, day=d, f=f, vol=float(vol),
+                oid=f"MAN-{fp[:6].upper()}-{d+1:02d}-{code}", ts=datetime.now().isoformat()))
+            st.toast(f"Manual order staged for {code} — a human must approve it in 🤖 Agent & Approvals", icon="📲")
+            st.rerun(scope="fragment")
+    if jump:
+        st.session_state.nav = "🤖 Agent & Approvals"
+        st.rerun(scope="fragment")
+    t1, t2 = st.columns([7, 5], gap="medium")
+    with t1:
+        st.plotly_chart(fig_field_daily(run, d, f, active), use_container_width=True, config=PLOT_CFG, key="cam_field_fig")
+    with t2:
+        tdf = pd.DataFrame({
+            "Day": np.arange(1, d + 2),
+            "Moisture % vol": (wp + (fc - wp) * (1 - A["dr"][f, :d + 1] / run["taw"][f])) * 100,
+            "Tmax °C": w.tmax[:d + 1].values, "ET₀ mm": w.et0[:d + 1].values,
+            "Allocated m³": A["alloc"][f, :d + 1], "Ks": A["ks"][f, :d + 1]})
+        st.dataframe(tdf.round(2), use_container_width=True, hide_index=True, height=300, key="cam_log")
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇ Sensor snapshot (CSV)", tdf.round(3).to_csv(index=False),
+                           file_name=f"fieldcam_{code}_day{d+1}.csv", mime="text/csv", key="cam_csv")
+        if scene["kind"] == "photo":
+            mime = "image/png" if scene["bytes"][:8].startswith(b"\x89PNG") else "image/jpeg"
+            d2.download_button("⬇ Camera frame (image)", scene["bytes"],
+                               file_name="farm_scene.jpg", mime=mime, key="cam_img_dl")
+        else:
+            d2.download_button("⬇ Camera frame (SVG)", scene_svg(vals, clock),
+                               file_name=f"fieldcam_{code}_day{d+1}.svg", mime="image/svg+xml", key="cam_svg_dl")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Persistence — local SQLite audit trail
+# ─────────────────────────────────────────────────────────────────────────────
+
+@st.cache_resource
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect("acequia_audit.db", check_same_thread=False)
+    conn.execute("""CREATE TABLE IF NOT EXISTS approvals(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, sim_day INTEGER,
+        strategy TEXT, order_id TEXT, field TEXT, volume_m3 REAL, decision TEXT, note TEXT, actor TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS runs(
+        run_id TEXT PRIMARY KEY, ts TEXT, seed INTEGER, scenario TEXT, horizon INTEGER, config_json TEXT)""")
+    conn.commit()
+    return conn
+
+
+def db_log_run(run_id: str, cfg: Config) -> None:
+    conn = db()
+    conn.execute("INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?)",
+                 (run_id, datetime.now().isoformat(timespec="seconds"), cfg.seed,
+                  cfg.scenario, cfg.horizon, json.dumps(asdict(cfg))))
+    conn.commit()
+
+
+def db_log_decision(run_id: str, day: int, strategy: str, order_id: str, field: str,
+                    volume: float, decision: str, note: str) -> None:
+    conn = db()
+    conn.execute("INSERT INTO approvals(ts,run_id,sim_day,strategy,order_id,field,volume_m3,decision,note,actor) "
+                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (datetime.now().isoformat(timespec="seconds"), run_id, day + 1, strategy,
+                  order_id, field, float(volume), decision, note, "operator"))
+    conn.execute("DELETE FROM approvals WHERE id NOT IN (SELECT id FROM approvals ORDER BY id DESC LIMIT 500)")
+    conn.commit()
+
+
+def db_audit_df() -> pd.DataFrame:
+    return pd.read_sql_query("SELECT ts,run_id,sim_day,strategy,order_id,field,volume_m3,decision,note,actor "
+                             "FROM approvals ORDER BY id DESC LIMIT 200", db())
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Allocation engine
+# ─────────────────────────────────────────────────────────────────────────────
+
+def solve_lp(demand: np.ndarray, b: np.ndarray, urg: np.ndarray, floors: np.ndarray,
+             caps_s: np.ndarray, caps_z: np.ndarray):
+    """Maximize Σ benefit·urgency·x − water cost, s.t. demand / source / zone / survival-floor constraints."""
+    pairs = [(f, s) for f in range(NF) for s in ZONE_SRC[ZF[f]]]
+    n = len(pairs)
+    c = np.array([-(b[f] * urg[f] - COST[s]) for f, s in pairs])
+    rows, ub = [], []
+    for f in range(NF):
+        row = np.zeros(n)
+        for i, (pf, _) in enumerate(pairs):
+            if pf == f:
+                row[i] = 1.0
+        rows.append(row); ub.append(demand[f])
+    for s in range(NS):
+        row = np.zeros(n)
+        for i, (_, ps) in enumerate(pairs):
+            if ps == s:
+                row[i] = 1.0
+        rows.append(row); ub.append(caps_s[s])
+    for z in range(NZ):
+        row = np.zeros(n)
+        for i, (pf, _) in enumerate(pairs):
+            if ZF[pf] == z:
+                row[i] = 1.0
+        rows.append(row); ub.append(caps_z[z])
+    for f in range(NF):
+        if floors[f] > 1e-9:
+            row = np.zeros(n)
+            for i, (pf, _) in enumerate(pairs):
+                if pf == f:
+                    row[i] = -1.0
+            rows.append(row); ub.append(-floors[f])
+    res = linprog(c, A_ub=np.array(rows), b_ub=np.array(ub),
+                  bounds=[(0.0, float(demand[f])) for f, _ in pairs], method="highs")
+    r = np.zeros((NF, NS))
+    if res.success:
+        for i, (f, s) in enumerate(pairs):
+            r[f, s] = max(0.0, res.x[i])
+        return r.sum(axis=1), r, True
+    return None, None, False
+
+
+def make_router(caps_s: np.ndarray, caps_z: np.ndarray):
+    cs, cz = caps_s.copy(), caps_z.copy()
+    x, r = np.zeros(NF), np.zeros((NF, NS))
+
+    def push(order, targets):
+        for f in order:
+            need = float(targets[f]) - x[f]
+            for s in ZONE_SRC[ZF[f]]:
+                if need <= 1e-9:
+                    break
+                take = min(need, cs[s], cz[ZF[f]])
+                if take > 0:
+                    r[f, s] += take; cs[s] -= take; cz[ZF[f]] -= take
+                    x[f] += take; need -= take
+    return push, x, r, cs
+
+
+def allocate(name: str, demand, b, urg, floors, caps_s, caps_z):
+    if name == "LP Optimizer":
+        x, r, ok = solve_lp(demand, b, urg, floors, caps_s, caps_z)
+        if ok:
+            return x, r
+        name = "Economic Greedy"  # graceful fallback, keeps run alive
+    push, x, r, cs = make_router(caps_s, caps_z)
+    orchard = [f for f in range(NF) if floors[f] > 1e-9]
+    push(sorted(orchard, key=lambda f: SEN[f]), floors)
+    if name == "Proportional Share":
+        rem = np.maximum(0.0, demand - x)
+        ratio = min(1.0, cs.sum() / max(rem.sum(), 1e-9))
+        sat = x / np.maximum(demand, 1e-9)
+        push(list(np.argsort(sat)), x + rem * ratio)
+        push(list(np.argsort(x / np.maximum(demand, 1e-9))), demand)  # reuse leftovers
+    elif name == "Seniority Priority":
+        push(list(np.argsort(SEN)), demand)
+    else:  # Economic Greedy
+        push(list(np.argsort(-b)), demand)
+    return x, r
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Simulation core — deterministic, seeded, precomputed then played back live
+# ─────────────────────────────────────────────────────────────────────────────
+
+def crop_arrays(crops: pd.DataFrame):
+    cm = crops.set_index("Crop")
+    kc = np.array([cm.loc[f["crop"], "Kc"] for f in FIELDS], float)
+    mad = np.array([cm.loc[f["crop"], "MAD"] for f in FIELDS], float)
+    ky = np.array([cm.loc[f["crop"], "Ky"] for f in FIELDS], float)
+    val = np.array([cm.loc[f["crop"], "Value ($/ha)"] for f in FIELDS], float)
+    root = np.array([cm.loc[f["crop"], "Root (m)"] for f in FIELDS], float)
+    tree = np.array([bool(cm.loc[f["crop"], "Tree floor"]) for f in FIELDS])
+    fc = np.array([SOILS[f["soil"]][0] for f in FIELDS])
+    wp = np.array([SOILS[f["soil"]][1] for f in FIELDS])
+    taw = (fc - wp) * root * 1000.0  # mm
+    return kc, mad, ky, val, tree, taw
+
+
+def build_weather(cfg: Config, rng):
+    H = cfg.horizon
+    t = np.arange(H + 7)
+    seasonal = 5.05 + 0.75 * np.sin(2 * np.pi * (t + 10) / 60)
+    hump = np.clip(1 - np.abs(t - 14) / 7, 0, 1)
+    et0 = np.clip(seasonal * (1 + cfg.heat / 100 * hump) + rng.normal(0, 0.32, H + 7), 2.5, 12)
+    rain = np.where(rng.random(H + 7) < 0.09 * cfg.supply, rng.exponential(5.0, H + 7) + 1.0, 0.0)
+    rain[H:] = 0.0
+    tmax = 25 + 5 * np.sin(2 * np.pi * (t + 8) / 60) + 9 * cfg.heat / 100 * hump + rng.normal(0, 1.1, H + 7)
+    return pd.DataFrame(dict(et0=et0, rain=rain, tmax=tmax)), hump
+
+
+def simulate(cfg: Config, crops: pd.DataFrame) -> dict:
+    H = cfg.horizon
+    rng = np.random.default_rng(cfg.seed)
+    kc, mad, ky, val, tree, taw = crop_arrays(crops)
+    raw = mad * taw
+    weather, hump = build_weather(cfg, rng)
+    dr0 = taw * rng.uniform(0.30, 0.55, NF)
+    inflow = INFLOW_BASE * cfg.supply
+    caps_z = BASE_ZCAP * cfg.canal
+    base_daily_rev = float((val * AREA).sum() / H)
+    problem, strats, events = None, {}, {}
+
+    for sd in STRATS:
+        name = sd["name"]
+        dr = dr0.copy()
+        storage = RES_START
+        A = {k: np.zeros((NF, H)) for k in
+             ("alloc", "demand", "ks", "eta", "etc", "dp", "loss", "met", "dr", "resid", "floors")}
+        A["route"] = np.zeros((NF, NS, H))
+        A["store"] = np.zeros(H + 1)
+        A["src_use"] = np.zeros((NS, H)); A["zone_use"] = np.zeros((NZ, H))
+        A["caps_s"] = np.zeros((NS, H))
+        for k in ("unmet", "jain", "rev_cum", "loss_cum", "cost_cum", "critical", "supply"):
+            A[k] = np.zeros(H)
+        ev, breached, prev_stage, heat_announced = [], set(), 0, False
+
+        def add(day, sev, title, detail, **trace):
+            ev.append(dict(day=day, sev=sev, title=title, detail=detail, trace=trace))
+
+        add(0, "info", "Run initialized",
+            f"Seed {cfg.seed} · {cfg.scenario} · {H}-day horizon · plan «{name}» staged for review.",
+            signal="run.seed", value=cfg.seed, rule="bootstrap")
+
+        for d in range(H):
+            et0, rain_mm = float(weather.et0[d]), float(weather.rain[d])
+            etc = kc * et0
+            ks = np.where(dr <= raw, 1.0, np.clip((taw - dr) / np.maximum(taw - raw, 1e-9), 0, 1))
+            demand_mm = np.clip(etc + np.maximum(0.0, dr - raw) / RECOVERY_DAYS, 0, MAX_DEPTH)
+            demand = demand_mm * 10 * AREA / EFF
+            well_b = WELL_B if not (cfg.well_fail and cfg.fail_day <= d + 1 <= cfg.fail_day + 4) else 0.0
+            cs = np.array([min(RES_RELEASE, max(0.0, storage - RES_DEAD + inflow)),
+                           max(0.0, RIVER_BASE * cfg.supply - ENV_FLOW), WELL_A, well_b, RECYC])
+            b = val * ky * EFF / (H * np.maximum(etc, 0.5) * 10)
+            urg = 1 + cfg.urgency * dr / taw
+            floors = np.where(tree, np.minimum(demand, 0.35 * etc * 10 * AREA / EFF), 0.0)
+            if floors.sum() > 0.9 * cs.sum():
+                floors *= 0.9 * cs.sum() / floors.sum()
+            if problem is None:
+                problem = dict(demand=demand.copy(), b=b.copy(), urg=urg.copy(),
+                               floors=floors.copy(), caps_s=cs.copy(), caps_z=caps_z.copy())
+            x, r = allocate(name, demand, b, urg, floors, cs, caps_z)
+            net_mm = x * EFF / (10 * AREA)
+            inputs = rain_mm + net_mm
+            eta = np.minimum(ks * etc, dr + inputs)
+            dr_raw = dr + eta - inputs
+            dp = np.maximum(0.0, -dr_raw)
+            dr_new = np.clip(dr_raw, 0, taw)
+            resid = inputs - eta - dp - (dr - dr_new)
+            loss = val * AREA * ky * np.clip(1 - eta / np.maximum(etc, 1e-6), 0, 1) / H
+            met = np.where(demand > 1.0, x / np.maximum(demand, 1e-9), 1.0)
+
+            A["alloc"][:, d] = x; A["route"][:, :, d] = r; A["demand"][:, d] = demand
+            A["ks"][:, d] = ks; A["eta"][:, d] = eta; A["etc"][:, d] = etc
+            A["dp"][:, d] = dp; A["loss"][:, d] = loss; A["met"][:, d] = met
+            A["dr"][:, d] = dr; A["resid"][:, d] = resid; A["floors"][:, d] = floors
+            A["src_use"][:, d] = r.sum(axis=0); A["zone_use"][:, d] = np.bincount(ZF, weights=x, minlength=NZ)
+            A["caps_s"][:, d] = cs; A["store"][d] = storage
+            A["supply"][d] = cs.sum(); A["unmet"][d] = max(0.0, demand.sum() - x.sum())
+            sm = met[demand > 1.0]
+            A["jain"][d] = (sm.sum() ** 2 / (len(sm) * (sm ** 2).sum())) if len(sm) and (sm ** 2).sum() > 0 else 1.0
+            A["loss_cum"][d] = (A["loss_cum"][d - 1] if d else 0) + loss.sum()
+            A["rev_cum"][d] = base_daily_rev * (d + 1) - A["loss_cum"][d]
+            A["cost_cum"][d] = (A["cost_cum"][d - 1] if d else 0) + float((r * COST).sum())
+            A["critical"][d] = int((ks < 0.5).sum())
+
+            release = float(r[:, 0].sum())
+            evap_eff = min(EVAP, max(0.0, storage + inflow - release - RES_DEAD))
+            s_new = storage + inflow - release - evap_eff
+            spill = max(0.0, s_new - RES_CAP)
+            storage = min(s_new, RES_CAP)
+            pct = storage / RES_CAP
+            stage = 0 if pct >= 0.6 else 1 if pct >= 0.4 else 2 if pct >= 0.25 else 3
+            if stage > prev_stage:
+                add(d, "warning" if stage < 3 else "critical", f"Drought Stage {stage} engaged",
+                    f"Mirador Reservoir at {pct:.0%} of capacity. Rationing tightened to "
+                    f"{cs.sum() / max(demand.sum(), 1):.0%} of gross demand.",
+                    signal="reservoir.storage_pct", value=round(pct, 3), threshold=[0.6, 0.4, 0.25][min(stage - 1, 2)],
+                    rule="stage = f(storage) → tighten rationing")
+            prev_stage = stage
+            if cfg.well_fail and d + 1 == cfg.fail_day:
+                add(d, "critical", "Well B offline — simulated pump fault",
+                    f"East Mesa loses {WELL_B:,.0f} m³/day for 5 days. Agent recommends deficit schedule "
+                    "for F11 sorghum & F12 pasture; protect F10 onion.",
+                    signal="well_b.flow", value=0, threshold=WELL_B, rule="fault window → reroute & deficit")
+            if cfg.well_fail and d + 1 == cfg.fail_day + 5:
+                add(d, "success", "Well B restored", "Pump repaired (simulated). East Mesa conveyance back to normal.",
+                    signal="well_b.flow", value=WELL_B, rule="repair complete")
+            if not heat_announced and cfg.heat > 0 and hump[d] > 0.05:
+                heat_announced = True
+                add(d, "warning", f"Heatwave: ET₀ +{cfg.heat:.0f}%",
+                    "Reference evapotranspiration elevated through ~day 21. Demand forecast revised upward.",
+                    signal="et0.anomaly", value=f"+{cfg.heat:.0f}%", rule="heat hump → raise forecast")
+            if rain_mm > 0.5:
+                add(d, "info", f"Rain event {rain_mm:.1f} mm",
+                    "Precipitation credited to root-zone balance; irrigation demand relieved.",
+                    signal="weather.rain_mm", value=round(rain_mm, 1), rule="rain → soil credit")
+            for f in range(NF):
+                if ks[f] < 0.5 and f not in breached:
+                    breached.add(f)
+                    add(d, "critical", f"Stress breach · {FIELDS[f]['code']} {FIELDS[f]['name']}",
+                        f"{FIELDS[f]['crop']} Ks={ks[f]:.2f} (<0.50). Yield loss accruing — review allocation priority.",
+                        signal=f"{FIELDS[f]['code']}.Ks", value=round(float(ks[f]), 2), threshold=0.5,
+                        rule="Ks<0.5 → escalate")
+            dr = dr_new
+        A["store"][H] = storage
+        strats[name] = A
+        events[name] = ev
+
+    fp_src = json.dumps([asdict(cfg), crops.round(4).to_dict("list")], sort_keys=True)
+    fp = hashlib.sha1(fp_src.encode()).hexdigest()[:12]
+    run = dict(cfg=cfg, crops=crops, fp=fp, weather=weather, strats=strats, events=events,
+               problem=problem, taw=taw, raw=raw, dr0=dr0, kc=kc, ky=ky, val=val,
+               meta=dict(area=float(AREA.sum()), baseline_rev=float((val * AREA).sum())))
+    run["tests"] = validate_run(run)
+    return run
+
+
+def validate_run(run: dict) -> pd.DataFrame:
+    """Feasibility, mass balance, shortage response, LP dominance, stability, determinism."""
+    cfg, p, strats = run["cfg"], run["problem"], run["strats"]
+    H = cfg.horizon
+    rows = []
+    viol, checks = 0.0, 0
+    for name, A in strats.items():
+        for d in range(H):
+            viol = max(viol, float(np.max(A["src_use"][:, d] - A["caps_s"][:, d])),
+                       float(np.max(A["zone_use"][:, d] - BASE_ZCAP * cfg.canal)),
+                       float(np.max(A["alloc"][:, d] - A["demand"][:, d])),
+                       float(np.max(A["floors"][:, d] - A["alloc"][:, d])),
+                       float(-np.min(A["alloc"][:, d])))
+            checks += NS + NZ + 3 * NF
+    rows.append(("Allocation feasibility", checks, f"max violation {max(viol, 0):.2e} m³", "≤ 1e-4 m³", max(viol, 0) <= 1e-4))
+    resid = max(float(np.abs(A["resid"]).max()) for A in strats.values())
+    rows.append(("Soil water mass balance", 4 * H * NF, f"max |residual| {resid:.2e} mm", "≤ 1e-6 mm", resid <= 1e-6))
+    xh, rh, okh = solve_lp(p["demand"], p["b"], p["urg"], p["floors"] * 0.5, p["caps_s"] * 0.5, p["caps_z"])
+    use_ratio = xh.sum() / max(p["caps_s"].sum() * 0.5, 1e-9) if okh else 9.9
+    unmet = p["demand"].sum() - (xh.sum() if okh else 0)
+    rows.append(("Shortage response (50% supply)", 2, f"usage {use_ratio:.3f}·cap · unmet {unmet:,.0f} m³",
+                 "usage ≤ 1.0 and unmet > 0", okh and use_ratio <= 1.0001 and unmet > 0))
+    xl, rl, okl = solve_lp(p["demand"], p["b"], p["urg"], p["floors"], p["caps_s"], p["caps_z"])
+
+    def obj(x, r):
+        return float((p["b"] * p["urg"] * x).sum() - (r * COST).sum())
+
+    margins = [obj(xl, rl) - obj(A["alloc"][:, 0], A["route"][:, :, 0])
+               for n, A in strats.items() if n != "LP Optimizer"]
+    mm = min(margins)
+    rows.append(("LP dominates heuristics (day 1)", 3, f"min objective margin ${mm:,.2f}", "≥ −$0.01", okl and mm >= -0.01))
+    xp, rp, okp = solve_lp(p["demand"], p["b"], p["urg"], p["floors"], p["caps_s"] * 1.01, p["caps_z"])
+    dobj = abs(obj(xp, rp) - obj(xl, rl)) / max(abs(obj(xl, rl)), 1e-9) * 100 if okp and okl else 99.0
+    rows.append(("Optimization stability (+1% supply)", 1, f"Δobjective {dobj:.3f}%", "≤ 2.0%", okp and dobj <= 2.0))
+    xl2, _, ok2 = solve_lp(p["demand"], p["b"], p["urg"], p["floors"], p["caps_s"], p["caps_z"])
+    dd = float(np.abs(xl - xl2).max()) if okl and ok2 else 9.9
+    rows.append(("Solver determinism (re-solve)", 1, f"max |Δx| {dd:.2e} m³", "= 0", dd <= 1e-9))
+    return pd.DataFrame(rows, columns=["Test", "Checks", "Observed", "Threshold", "Passed"])
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Figures
+# ─────────────────────────────────────────────────────────────────────────────
+
+def fig_map(run: dict, d: int, active: str) -> go.Figure:
+    A = run["strats"][active]
+    fig = go.Figure()
+    river = [(2.8, 9.2), (3.4, 7.0), (3.2, 5.2), (4.2, 3.4), (5.6, 1.6), (7.4, 0.4)]
+    for w, a in [(9, 0.14), (5, 0.55)]:
+        fig.add_trace(go.Scatter(x=[p[0] for p in river], y=[p[1] for p in river], mode="lines",
+                                 line=dict(color=hex_rgba(WATER2, a), width=w), hoverinfo="skip"))
+    res_poly = [(0.3, 9.0), (2.7, 9.0), (2.9, 10.5), (0.5, 10.6)]
+    fig.add_trace(go.Scatter(x=[p[0] for p in res_poly] + [res_poly[0][0]],
+                             y=[p[1] for p in res_poly] + [res_poly[0][1]], fill="toself",
+                             fillcolor=hex_rgba(WATER2, 0.45), line=dict(color=WATER2, width=2),
+                             hoverinfo="text", text=f"Mirador Reservoir<br>{A['store'][d]:,.0f} m³ ({A['store'][d]/RES_CAP:.0%})"))
+    for pts, col in [([(2.8, 9.6), (3.5, 7.7)], WATER2), ([(2.6, 9.1), (1.7, 6.0)], WATER2),
+                     ([(0.5, 6.2), (1.6, 5.0)], CROP)]:
+        fig.add_trace(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines",
+                                 line=dict(color=hex_rgba(col, 0.6), width=2.5, dash="dash"), hoverinfo="skip"))
+    maxa = max(float(A["alloc"][:, d].max()), 1.0)
+    cx, cy, labels, pulses = [], [], [], []
+    for f, fld in enumerate(FIELDS):
+        poly = fld["poly"]
+        ks = float(A["ks"][f, d]); alloc = float(A["alloc"][f, d])
+        irrigating = alloc > 50
+        fig.add_trace(go.Scatter(
+            x=[p[0] for p in poly] + [poly[0][0]], y=[p[1] for p in poly] + [poly[0][1]],
+            fill="toself", fillcolor=hex_rgba(stress_color(ks), 0.55),
+            line=dict(color=WATER if irrigating else "rgba(233,245,236,.28)", width=3 if irrigating else 1.2),
+            hoverinfo="text",
+            text=(f"<b>{fld['code']} · {fld['name']}</b><br>{fld['crop']} · {fld['area']} ha · {fld['soil']}<br>"
+                  f"{fld['method']} (η={EFF[f]:.0%}) · {ZONES[ZF[f]]['name']}<br>"
+                  f"Demand {A['demand'][f, d]:,.0f} m³ · Allocated {alloc:,.0f} m³ ({A['met'][f, d]:.0%})<br>"
+                  f"Ks {ks:.2f} · Depletion {A['dr'][f, d]/run['taw'][f]:.0%} TAW")))
+        mx, my = float(np.mean([p[0] for p in poly])), float(np.mean([p[1] for p in poly]))
+        cx.append(mx); cy.append(my)
+        labels.append(f"{fld['code']}<br>{A['met'][f, d]:.0%}")
+        if irrigating:
+            pulses.append((mx, my, 6 + 18 * math.sqrt(alloc / maxa)))
+    fig.add_trace(go.Scatter(x=cx, y=cy, mode="text", text=labels,
+                             textfont=dict(size=10, color=INK), hoverinfo="skip"))
+    if pulses:
+        fig.add_trace(go.Scatter(x=[p[0] for p in pulses], y=[p[1] for p in pulses], mode="markers",
+                                 marker=dict(symbol="circle-open", color=WATER,
+                                             size=[p[2] for p in pulses], line=dict(width=2, color=WATER)),
+                                 hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=[8.8, 11.3, 0.5, 4.2], y=[6.35, 6.35, 6.2, 3.4], mode="markers+text",
+                             marker=dict(symbol=["circle", "circle", "square", "diamond"], size=12,
+                                         color=["#2dd4bf", AGENT, CROP, WATER], line=dict(color=INK, width=1)),
+                             text=["Well A", "Well B", "Recycled", "Intake"], textposition="top center",
+                             textfont=dict(size=9, color=MUTED), hoverinfo="text",
+                             hovertext=[f"{SOURCES[s]['name']}<br>{A['src_use'][s, d]:,.0f} / {A['caps_s'][s, d]:,.0f} m³ today"
+                                        for s in (2, 3, 4, 1)]))
+    fig.add_trace(go.Scatter(x=[0.01], y=[0.01], mode="markers", hoverinfo="skip",
+                             marker=dict(color=[0, 1], colorscale=STRESS_SCALE, cmin=0, cmax=1, opacity=0, size=0.1,
+                                         showscale=True, colorbar=dict(title=dict(text="Ks", font=dict(size=11)),
+                                                                       thickness=10, len=0.55, x=1.01,
+                                                                       tickvals=[0, 0.5, 1], ticktext=["stressed", "mild", "ok"]))))
+    shapes = [dict(type="rect", x0=a, y0=b, x1=c, y1=d_, line=dict(color="rgba(163,230,53,.22)", width=1, dash="dot"))
+              for a, b, c, d_ in [(3.3, 6.5, 11.9, 9.0), (0.5, 2.0, 7.6, 6.1), (7.8, 1.4, 11.9, 6.4)]]
+    fig.update_layout(shapes=shapes, annotations=[
+        dict(x=7.6, y=9.2, text="NORTH RIDGE · CANAL", showarrow=False, font=dict(size=9, color=MUTED)),
+        dict(x=2.0, y=6.25, text="VALLEY FLOOR · RIVER", showarrow=False, font=dict(size=9, color=MUTED)),
+        dict(x=9.9, y=1.15, text="EAST MESA · WELLS", showarrow=False, font=dict(size=9, color=MUTED)),
+        dict(x=11.5, y=10.3, text="N ↑", showarrow=False, font=dict(size=13, color=INK)),
+        dict(x=10.5, y=0.35, text="500 m", showarrow=False, font=dict(size=9, color=MUTED)),
+        dict(x=1.6, y=9.75, text=f"{A['store'][d]/RES_CAP:.0%}", showarrow=False, font=dict(size=12, color=INK))])
+    fig.add_shape(type="line", x0=9.5, y0=0.55, x1=11.5, y1=0.55, line=dict(color=MUTED, width=2))
+    fig.update_layout(height=540, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(16,26,20,.5)",
+                      margin=dict(l=0, r=0, t=6, b=0), showlegend=False, dragmode=False,
+                      font=dict(family="Segoe UI", color=INK),
+                      hoverlabel=dict(bgcolor="#13221a", bordercolor="#24402f"))
+    fig.update_xaxes(visible=False, range=[-0.2, 12.2])
+    fig.update_yaxes(visible=False, range=[0, 11], scaleanchor="x", scaleratio=1)
+    return fig
+
+
+def fig_sankey(run: dict, d: int, active: str) -> go.Figure:
+    A = run["strats"][active]
+    r = A["route"][:, :, d]
+    labels, colors = [], []
+    for s in range(NS):
+        labels.append(f"{SOURCES[s]['short']}<br>{A['src_use'][s, d]:,.0f} m³"); colors.append(SOURCES[s]["color"])
+    for z in range(NZ):
+        labels.append(f"{ZONES[z]['name']}<br>{A['zone_use'][z, d]:,.0f} m³"); colors.append("#2e7d5b")
+    for f in range(NF):
+        labels.append(f"{FIELDS[f]['code']} {FIELDS[f]['crop']}"); colors.append(stress_color(float(A["ks"][f, d])))
+    src, tgt, val, col = [], [], [], []
+    for s in range(NS):
+        for z in SOURCES[s]["zones"]:
+            v = float(sum(r[f, s] for f in range(NF) if ZF[f] == z))
+            if v > 1:
+                src.append(s); tgt.append(NS + z); val.append(v); col.append(hex_rgba(SOURCES[s]["color"], 0.32))
+    for f in range(NF):
+        v = float(r[f].sum())
+        if v > 1:
+            src.append(NS + ZF[f]); tgt.append(NS + NZ + f); val.append(v)
+            col.append(hex_rgba(stress_color(float(A["ks"][f, d])), 0.32))
+    fig = go.Figure(go.Sankey(
+        arrangement="snap",
+        node=dict(label=labels, color=colors, pad=13, thickness=15,
+                  line=dict(color="rgba(233,245,236,.2)", width=0.5)),
+        link=dict(source=src, target=tgt, value=val, color=col,
+                  hovertemplate="%{source.label} → %{target.label}<br>%{value:,.0f} m³<extra></extra>")))
+    fig.update_layout(height=470, paper_bgcolor="rgba(0,0,0,0)", font=dict(family="Segoe UI", color=INK, size=11),
+                      margin=dict(l=6, r=6, t=10, b=6))
+    return fig
+
+
+def fig_alloc_bars(run: dict, d: int, active: str) -> go.Figure:
+    A = run["strats"][active]
+    codes = [f["code"] for f in FIELDS][::-1]
+    alloc = A["alloc"][:, d][::-1]
+    unmet = np.maximum(0, A["demand"][:, d] - A["alloc"][:, d])[::-1]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(y=codes, x=alloc, orientation="h", name="Allocated", marker_color=WATER,
+                         hovertemplate="%{y}: %{x:,.0f} m³ allocated<extra></extra>"))
+    fig.add_trace(go.Bar(y=codes, x=unmet, orientation="h", name="Unmet demand",
+                         marker_color=hex_rgba(DANGER, 0.32),
+                         hovertemplate="%{y}: %{x:,.0f} m³ unmet<extra></extra>"))
+    fig.update_layout(barmode="stack", xaxis_title="m³ today")
+    return theme(fig, 400)
+
+
+def fig_fan(run: dict, d: int, active: str) -> go.Figure:
+    A, cfg, w = run["strats"][active], run["cfg"], run["weather"]
+    H = cfg.horizon
+    x = np.arange(1, H + 1)
+    kc, eff, area = run["kc"], EFF, AREA
+    fc_demand = np.array([float((kc * w.et0[t] * 10 * area / eff).sum()) for t in range(H + 7)])
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=A["supply"][:H], name="Available supply", line=dict(color=WATER, width=2.5),
+                             hovertemplate="Day %{x}: %{y:,.0f} m³ supply<extra></extra>"))
+    fig.add_trace(go.Scatter(x=x[:d + 1], y=A["demand"][:H][:d + 1], name="Gross demand (simulated)",
+                             line=dict(color=SOIL, width=2.5),
+                             hovertemplate="Day %{x}: %{y:,.0f} m³ demand<extra></extra>"))
+    lead = np.arange(d + 1, min(H, d + 8))
+    if len(lead):
+        fc = fc_demand[lead]; err = fc * (0.08 + 0.025 * (lead - d))
+        fig.add_trace(go.Scatter(x=lead + 1, y=fc + err, mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scatter(x=lead + 1, y=fc - err, mode="lines", line=dict(width=0), fill="tonexty",
+                                 fillcolor=hex_rgba(SOIL, 0.13), hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scatter(x=lead + 1, y=fc, name="7-day demand outlook",
+                                 line=dict(color=SOIL, width=2, dash="dash"),
+                                 hovertemplate="Day %{x}: %{y:,.0f} m³ forecast<extra></extra>"))
+    fig.add_vline(x=d + 1, line=dict(color="rgba(233,245,236,.35)", width=1, dash="dot"))
+    fig.update_xaxes(title="Simulation day"); fig.update_yaxes(title="m³ / day")
+    return theme(fig, 380)
+
+
+def fig_weather(run: dict, d: int) -> go.Figure:
+    w = run["weather"]; H = run["cfg"].horizon
+    x = np.arange(1, H + 1)
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(go.Bar(x=x, y=w.rain[:H], name="Rain (mm)", marker_color=hex_rgba(WATER2, 0.6)), secondary_y=True)
+    fig.add_trace(go.Scatter(x=x, y=w.et0[:H], name="ET₀ (mm/day)", line=dict(color=SOIL, width=2.5)), secondary_y=False)
+    fig.add_trace(go.Scatter(x=x, y=w.tmax[:H], name="Tmax (°C)", line=dict(color=hex_rgba(DANGER, 0.8), width=1.8, dash="dot")), secondary_y=False)
+    fig.add_vline(x=d + 1, line=dict(color="rgba(233,245,236,.35)", width=1, dash="dot"))
+    fig.update_yaxes(title_text="ET₀ / °C", secondary_y=False, gridcolor="rgba(163,230,53,.08)")
+    fig.update_yaxes(title_text="Rain mm", secondary_y=True, showgrid=False, range=[0, max(20, w.rain[:H].max() * 2)])
+    return theme(fig, 380)
+
+
+def fig_moisture(run: dict, d: int, sel: list, active: str) -> go.Figure:
+    A = run["strats"][active]
+    fig = go.Figure()
+    hues = [WATER, CROP, SOIL, AGENT, "#fb923c", "#60a5fa", "#f87171", "#2dd4bf"]
+    x = np.arange(1, d + 2)
+    for i, code in enumerate(sel):
+        f = next(j for j, fld in enumerate(FIELDS) if fld["code"] == code)
+        fig.add_trace(go.Scatter(x=x, y=A["dr"][f, :d + 1] / run["taw"][f] * 100, name=f"{code} {FIELDS[f]['crop']}",
+                                 line=dict(color=hues[i % len(hues)], width=2.2),
+                                 hovertemplate="%{fullData.name}<br>Day %{x}: %{y:.0f}% TAW depleted<extra></extra>"))
+    mad_mean = float(np.mean(run["raw"] / run["taw"])) * 100
+    fig.add_hline(y=mad_mean, line=dict(color=hex_rgba(DANGER, 0.6), dash="dash", width=1.5),
+                  annotation_text="mean readily-available limit", annotation_font_color=MUTED)
+    fig.update_xaxes(title="Simulation day"); fig.update_yaxes(title="% of TAW depleted", range=[0, 100])
+    return theme(fig, 360)
+
+
+def fig_field_daily(run: dict, d: int, f: int, active: str) -> go.Figure:
+    A = run["strats"][active]; H = run["cfg"].horizon
+    x = np.arange(1, H + 1)
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(go.Bar(x=x, y=A["demand"][f], name="Gross demand", marker_color=hex_rgba(SOIL, 0.35)), secondary_y=False)
+    fig.add_trace(go.Bar(x=x[:d + 1], y=A["alloc"][f, :d + 1], name="Allocated", marker_color=WATER), secondary_y=False)
+    fig.add_trace(go.Scatter(x=x[:d + 1], y=A["ks"][f, :d + 1], name="Ks (stress coeff.)",
+                             line=dict(color=CROP, width=2.5)), secondary_y=True)
+    fig.add_vline(x=d + 1, line=dict(color="rgba(233,245,236,.35)", width=1, dash="dot"))
+    fig.update_yaxes(title_text="m³/day", secondary_y=False, gridcolor="rgba(163,230,53,.08)")
+    fig.update_yaxes(title_text="Ks", secondary_y=True, range=[0, 1.05], showgrid=False)
+    fig.update_layout(barmode="overlay")
+    return theme(fig, 340)
+
+
+def fig_rev_cum(run: dict, d: int) -> go.Figure:
+    fig = go.Figure()
+    x = np.arange(1, d + 2)
+    for sd in STRATS:
+        A = run["strats"][sd["name"]]
+        y = A["rev_cum"][:d + 1] / 1000
+        fig.add_trace(go.Scatter(x=x, y=y, name=sd["name"], line=dict(color=sd["color"], width=2.6),
+                                 hovertemplate="%{fullData.name}<br>Day %{x}: $%{y:,.0f}k protected<extra></extra>"))
+        fig.add_annotation(x=d + 1, y=float(y[-1]), text=sd["name"].split()[0], showarrow=False,
+                           xanchor="left", font=dict(size=10, color=sd["color"]))
+    fig.update_xaxes(title="Simulation day"); fig.update_yaxes(title="Revenue protected ($k, modeled)")
+    return theme(fig, 380)
+
+
+def strategy_summary(run: dict) -> pd.DataFrame:
+    rows = []
+    for sd in STRATS:
+        A = run["strats"][sd["name"]]
+        dem, alloc = A["demand"].sum(), A["alloc"].sum()
+        rows.append(dict(Strategy=sd["name"],
+                         **{"Demand met %": 100 * alloc / max(dem, 1e-9),
+                            "Revenue protected $k": A["rev_cum"][-1] / 1000,
+                            "Yield loss $k": A["loss_cum"][-1] / 1000,
+                            "Equity (Jain)": float(A["jain"].mean()),
+                            "Critical field-days": int(A["critical"].sum()),
+                            "Water cost $k": A["cost_cum"][-1] / 1000,
+                            "Unmet demand (m³)": float(A["unmet"].sum())}))
+    return pd.DataFrame(rows)
+
+
+def fig_tradeoff(run: dict, summary: pd.DataFrame) -> go.Figure:
+    fig = go.Figure()
+    for _, row in summary.iterrows():
+        fig.add_trace(go.Scatter(
+            x=[row["Equity (Jain)"]], y=[row["Revenue protected $k"]], mode="markers+text",
+            name=row["Strategy"], text=[row["Strategy"]], textposition="top center",
+            textfont=dict(color=STRAT_COLOR[row["Strategy"]], size=11),
+            marker=dict(size=14 + row["Demand met %"] * 0.45, color=STRAT_COLOR[row["Strategy"]],
+                        line=dict(color=INK, width=1.2), opacity=0.9),
+            hovertemplate=(f"<b>{row['Strategy']}</b><br>Equity {row['Equity (Jain)']:.3f}<br>"
+                           f"Revenue ${row['Revenue protected $k']:,.0f}k<br>Demand met {row['Demand met %']:.0f}%<extra></extra>")))
+    fig.update_xaxes(title="Equity — Jain fairness index →", range=[0.5, 1.06])
+    fig.update_yaxes(title="Revenue protected ($k) →")
+    return theme(fig, 380, legend=False)
+
+
+def fig_heatmap(run: dict, d: int) -> go.Figure:
+    z = []
+    for f in range(NF):
+        row = []
+        for sd in STRATS:
+            A = run["strats"][sd["name"]]
+            dem = A["demand"][f, :d + 1].sum()
+            row.append(float(A["alloc"][f, :d + 1].sum() / dem) if dem > 1 else 1.0)
+        z.append(row)
+    codes = [f"{f['code']} {f['crop']}" for f in FIELDS]
+    fig = go.Figure(go.Heatmap(z=z[::-1], y=codes[::-1], x=[s["name"].split()[0] for s in STRATS],
+                               colorscale=STRESS_SCALE, zmin=0, zmax=1,
+                               texttemplate="%{z:.0%}", textfont=dict(size=11),
+                               colorbar=dict(title="met", thickness=10, len=0.8),
+                               hovertemplate="%{y} · %{x}<br>%{z:.0%} of demand met to date<extra></extra>"))
+    return theme(fig, 430, legend=False)
+
+
+def fig_balance(run: dict, d: int, active: str) -> go.Figure:
+    A = run["strats"][active]; w = run["weather"]
+    x = np.arange(1, d + 2)
+    alloc = A["alloc"][:, :d + 1].sum(axis=0)
+    net = (A["alloc"][:, :d + 1] * EFF[:, None]).sum(axis=0)
+    rain_v = w.rain[:d + 1].values * 10 * AREA.sum()
+    eta = (A["eta"][:, :d + 1] * 10 * AREA[:, None]).sum(axis=0)
+    dp = (A["dp"][:, :d + 1] * 10 * AREA[:, None]).sum(axis=0)
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=x, y=net, name="Net delivered to root zone", marker_color="#2dd4bf"))
+    fig.add_trace(go.Bar(x=x, y=alloc - net, name="Application losses", marker_color="rgba(157,184,166,.35)"))
+    fig.add_trace(go.Bar(x=x, y=rain_v, name="Rain input", marker_color=hex_rgba(WATER2, 0.65)))
+    fig.add_trace(go.Scatter(x=x, y=eta, name="Actual ET (crop use)", line=dict(color=CROP, width=2.6)))
+    fig.add_trace(go.Scatter(x=x, y=dp, name="Deep percolation", line=dict(color=SOIL, width=1.8, dash="dot")))
+    fig.update_layout(barmode="stack")
+    fig.update_xaxes(title="Simulation day"); fig.update_yaxes(title="m³ / day (whole farm)")
+    return theme(fig, 380)
+
+
+def fig_storage(run: dict, d: int, active: str) -> go.Figure:
+    A = run["strats"][active]; H = run["cfg"].horizon
+    x = np.arange(1, H + 2)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=A["store"] / 1000, name="Full run (projection)",
+                             line=dict(color=hex_rgba(WATER2, 0.3), width=1.5, dash="dot")))
+    fig.add_trace(go.Scatter(x=x[:d + 2], y=A["store"][:d + 2] / 1000, name="Storage to date",
+                             fill="tozeroy", fillcolor=hex_rgba(WATER2, 0.12), line=dict(color=WATER2, width=2.6)))
+    fig.add_hline(y=RES_DEAD / 1000, line=dict(color=hex_rgba(DANGER, 0.7), dash="dash"),
+                  annotation_text="dead pool", annotation_font_color=DANGER)
+    fig.add_hline(y=RES_CAP / 1000, line=dict(color="rgba(233,245,236,.25)", dash="dot"),
+                  annotation_text="capacity", annotation_font_color=MUTED)
+    fig.update_xaxes(title="Simulation day"); fig.update_yaxes(title="Reservoir storage (thousand m³)")
+    return theme(fig, 340)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Sections
+# ─────────────────────────────────────────────────────────────────────────────
+
+def render_command(run, d, active):
+    A = run["strats"][active]
+    section_title("🗺️", "Command Map",
+                  f"Live parcel view · Day {d+1} dispatch under <b>{active}</b>. Cyan outlines = fields irrigating today; "
+                  "fill color = crop water stress (Ks). Hover any parcel for its full water card.")
+    left, right = st.columns([7, 5], gap="medium")
+    with left:
+        st.plotly_chart(fig_map(run, d, active), use_container_width=True, config=PLOT_CFG, key="cmd_map")
+    with right:
+        zhtml = ""
+        for z in range(NZ):
+            zhtml += meter(f"🚰 {ZONES[z]['name']} conveyance", float(A["zone_use"][z, d]),
+                           BASE_ZCAP[z] * run["cfg"].canal, WATER)
+        html(f'<div class="panel"><b>Zone conveyance — today</b>{zhtml}</div>')
+        shtml = ""
+        for s in range(NS):
+            badge = ""
+            if s == 3 and A["caps_s"][s, d] == 0:
+                badge = '<span class="badge" style="background:rgba(239,68,68,.2);color:#f87171">FAULT</span>'
+            if s == 0:
+                badge = f'<span class="badge" style="background:rgba(56,189,248,.15);color:#38bdf8">{A["store"][d]/RES_CAP:.0%} full</span>'
+            shtml += meter(f"{SOURCES[s]['icon']} {SOURCES[s]['name']}", float(A["src_use"][s, d]),
+                           float(A["caps_s"][s, d]), SOURCES[s]["color"], badge)
+        html(f'<div class="panel"><b>Source withdrawals — today</b>{shtml}'
+             '<div class="small-note">Environmental flow of 1,500 m³/day is always reserved on the Verde River.</div></div>')
+    st.plotly_chart(fig_sankey(run, d, active), use_container_width=True, config=PLOT_CFG, key="cmd_sankey")
+    st.caption("Flow trace: every cubic meter from source → zone → field, exactly as routed by the active strategy.")
+    c1, c2 = st.columns([6, 5], gap="medium")
+    with c1:
+        df = pd.DataFrame({
+            "Field": [f["code"] for f in FIELDS], "Crop": [f["crop"] for f in FIELDS],
+            "Zone": [ZONES[ZF[f]]["name"] for f in range(NF)],
+            "Demand m³": A["demand"][:, d].round(0), "Allocated m³": A["alloc"][:, d].round(0),
+            "Met %": (A["met"][:, d] * 100).round(1), "Ks": A["ks"][:, d].round(2)})
+        st.dataframe(df, use_container_width=True, hide_index=True, height=430, key="cmd_tbl",
+                     column_config={"Met %": st.column_config.ProgressColumn("Met %", min_value=0, max_value=100, format="%.0f%%"),
+                                    "Ks": st.column_config.NumberColumn(format="%.2f")})
+    with c2:
+        st.plotly_chart(fig_alloc_bars(run, d, active), use_container_width=True, config=PLOT_CFG, key="cmd_bars")
+
+
+def render_forecast(run, d, active):
+    section_title("📈", "Forecast & Demand",
+                  "FAO-56-style demand model on synthetic telemetry. Solid lines are simulated observations to today; "
+                  "the dashed fan is the 7-day outlook with ensemble spread.")
+    separation_banner()
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        st.plotly_chart(fig_fan(run, d, active), use_container_width=True, config=PLOT_CFG, key="fc_fan")
+    with c2:
+        st.plotly_chart(fig_weather(run, d), use_container_width=True, config=PLOT_CFG, key="fc_weather")
+    sel = st.multiselect("Root-zone depletion trajectories (soil moisture telemetry, synthetic)",
+                         [f["code"] for f in FIELDS], default=["F01", "F05", "F06", "F10"], key="moist_sel")
+    if sel:
+        st.plotly_chart(fig_moisture(run, d, sel, active), use_container_width=True, config=PLOT_CFG, key="fc_moist")
+    st.divider()
+    code = st.selectbox("🔎 Field inspector", [f["code"] for f in FIELDS], key="inspect_field")
+    f = next(j for j, fld in enumerate(FIELDS) if fld["code"] == code)
+    fld, A = FIELDS[f], run["strats"][active]
+    html(f"""
+    <div class="panel"><b>{fld['code']} · {fld['name']}</b> — {fld['crop']} · {fld['area']} ha · {fld['soil']} ·
+    {fld['method']} (η={EFF[f]:.0%}) · {ZONES[ZF[f]]['name']} · water right #{fld['sen']}<br>
+    <span class="small-note">Kc={run['kc'][f]:.2f} · Ky={run['ky'][f]:.2f} · TAW={run['taw'][f]:.0f} mm ·
+    today: demand {A['demand'][f, d]:,.0f} m³ · allocated {A['alloc'][f, d]:,.0f} m³ ·
+    Ks={A['ks'][f, d]:.2f} · depletion {A['dr'][f, d]/run['taw'][f]:.0%} of TAW ·
+    modeled yield loss to date ${A['loss'][f, :d+1].sum():,.0f}</span></div>""")
+    st.plotly_chart(fig_field_daily(run, d, f, active), use_container_width=True, config=PLOT_CFG, key="fc_field")
+    st.caption("Crop coefficients, depletion limits (MAD), yield-response (Ky) and crop value are editable in the "
+               "sidebar under **🌱 Crop parameters** — the whole simulation recomputes instantly.")
+
+
+def render_lab(run, d, active):
+    summary = strategy_summary(run)
+    lp = summary.loc[summary.Strategy == "LP Optimizer"].iloc[0]
+    pr = summary.loc[summary.Strategy == "Proportional Share"].iloc[0]
+    section_title("⚖️", "Strategy Lab",
+                  f"Same farm, same shortage, four policies over the full {run['cfg'].horizon}-day horizon. "
+                  f"The optimizer protects <b>${lp['Revenue protected $k'] - pr['Revenue protected $k']:,.0f}k more</b> revenue "
+                  f"than proportional rationing — at an equity cost of "
+                  f"<b>{pr['Equity (Jain)'] - lp['Equity (Jain)']:.3f}</b> Jain index. Trade-offs are explicit, not hidden.")
+    st.dataframe(summary, use_container_width=True, hide_index=True, key="lab_tbl",
+                 column_config={"Demand met %": st.column_config.ProgressColumn("Demand met %", min_value=0, max_value=100, format="%.0f%%"),
+                                "Revenue protected $k": st.column_config.NumberColumn(format="%.1f"),
+                                "Yield loss $k": st.column_config.NumberColumn(format="%.1f"),
+                                "Equity (Jain)": st.column_config.NumberColumn(format="%.3f"),
+                                "Water cost $k": st.column_config.NumberColumn(format="%.1f"),
+                                "Unmet demand (m³)": st.column_config.NumberColumn(format="%.0f")})
+    best_rev = summary.loc[summary["Revenue protected $k"].idxmax(), "Strategy"]
+    best_eq = summary.loc[summary["Equity (Jain)"].idxmax(), "Strategy"]
+    html(f'<div class="ribbon"><span class="chip" style="border-color:{CROP}">🏆 Revenue: {best_rev}</span>'
+         f'<span class="chip" style="border-color:{SOIL}">🤝 Equity: {best_eq}</span>'
+         f'<span class="chip dim">Yield model: FAO-33 linear Ky proxy · revenue figures are modeled, not measured</span></div>')
+    for sd in STRATS:
+        html(f'<div class="small-note"><b style="color:{sd["color"]}">●</b> <b>{sd["name"]}</b> — {sd["desc"]}</div>')
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        st.plotly_chart(fig_rev_cum(run, d), use_container_width=True, config=PLOT_CFG, key="lab_rev")
+        st.caption("Live race: cumulative modeled revenue protected, growing day by day as the simulation plays.")
+    with c2:
+        st.plotly_chart(fig_tradeoff(run, summary), use_container_width=True, config=PLOT_CFG, key="lab_trade")
+        st.caption("The frontier: bubble size = share of demand met. No policy wins every axis — that is the decision.")
+    st.plotly_chart(fig_heatmap(run, d), use_container_width=True, config=PLOT_CFG, key="lab_heat")
+    st.caption("Per-field cumulative satisfaction to today under each policy — who each strategy chooses to sacrifice.")
+
+
+def render_balance(run, d, active):
+    A, w = run["strats"][active], run["weather"]
+    section_title("💧", "Water Balance Report",
+                  f"Daily farm-scale accounting under <b>{active}</b>. Every input, output and storage change is tracked; "
+                  "the residual column proves the books close.")
+    alloc = A["alloc"][:, :d + 1].sum(axis=0)
+    net = (A["alloc"][:, :d + 1] * EFF[:, None]).sum(axis=0)
+    rain_v = w.rain[:d + 1].values * 10 * AREA.sum()
+    eta = (A["eta"][:, :d + 1] * 10 * AREA[:, None]).sum(axis=0)
+    dp = (A["dp"][:, :d + 1] * 10 * AREA[:, None]).sum(axis=0)
+    dr_m3 = A["dr"][:, :d + 1] * 10 * AREA[:, None]
+    dr_prev = np.column_stack([run["dr0"], A["dr"][:, :d]]) * 10 * AREA[:, None]
+    dsoil = (dr_prev - dr_m3).sum(axis=0)
+    resid = np.abs(A["resid"][:, :d + 1]).max(axis=0)
+    html(f'<div class="ribbon">'
+         f'<span class="chip">Σ allocated {alloc.sum():,.0f} m³</span>'
+         f'<span class="chip">Σ crop ET {eta.sum():,.0f} m³</span>'
+         f'<span class="chip">Σ application losses {(alloc - net).sum():,.0f} m³</span>'
+         f'<span class="chip">Σ rain {rain_v.sum():,.0f} m³</span>'
+         f'<span class="chip" style="border-color:{OK};color:{OK}">max residual {resid.max():.2e} mm ✓ books close</span></div>')
+    c1, c2 = st.columns([7, 5], gap="medium")
+    with c1:
+        st.plotly_chart(fig_balance(run, d, active), use_container_width=True, config=PLOT_CFG, key="bal_flow")
+    with c2:
+        st.plotly_chart(fig_storage(run, d, active), use_container_width=True, config=PLOT_CFG, key="bal_store")
+    df = pd.DataFrame({
+        "Day": np.arange(1, d + 2),
+        "Date": [(START_DATE + timedelta(days=int(i))).strftime("%b %d") for i in range(d + 1)],
+        "Supply cap m³": A["supply"][:d + 1].round(0),
+        "Allocated m³": alloc.round(0), "Net delivered m³": net.round(0),
+        "App losses m³": (alloc - net).round(0), "Rain m³": rain_v.round(0),
+        "Crop ET m³": eta.round(0), "Deep perc m³": dp.round(0),
+        "ΔSoil storage m³": dsoil.round(0),
+        "Reservoir m³": A["store"][:d + 1].round(0),
+        "Max residual mm": resid})
+    st.dataframe(df, use_container_width=True, hide_index=True, height=420, key="bal_tbl",
+                 column_config={"Max residual mm": st.column_config.NumberColumn(format="%.2e")})
+    st.caption("ΔSoil storage > 0 means the root zone was mined (depletion grew) — deficit irrigation in action. "
+               "Reservoir balance: storageₜ₊₁ = storageₜ + inflow − release − evaporation − spill (exact).")
+
+
+def render_agent(run, d, active):
+    A, cfg = run["strats"][active], run["cfg"]
+    fp = run["fp"]
+    autonomy = st.session_state.sb_autonomy
+    supervised = autonomy.startswith("Supervised")
+    pct = A["store"][d] / RES_CAP
+    stage = 0 if pct >= 0.6 else 1 if pct >= 0.4 else 2 if pct >= 0.25 else 3
+    ration = A["supply"][d] / max(A["demand"][:, d].sum(), 1)
+    fault = cfg.well_fail and cfg.fail_day <= d + 1 <= cfg.fail_day + 4
+    section_title("🤖", "Agent & Approvals",
+                  "A transparent rule-based allocation agent monitors the run, explains every recommendation, "
+                  "and stages irrigation orders. <b>No order is dispatched — even in simulation — without a human decision.</b>")
+    html(f"""
+    <div class="panel" style="border-left:4px solid {AGENT}">
+      <b>Agent policy state</b> — Drought Stage <b>{stage}</b> · rationing at <b>{ration:.0%}</b> of gross demand ·
+      reservoir <b>{pct:.0%}</b> · autonomy <b>{'Supervised (human approves)' if supervised else 'Advisory (recommend only)'}</b> ·
+      active plan <b>{active}</b> {'· <span class="badge" style="background:rgba(239,68,68,.2);color:#f87171">WELL B FAULT</span>' if fault else ''}
+      <div class="small-note" style="margin-top:6px">🛡 SIMULATION ONLY — no real hardware is connected. Any real-world irrigation
+      operation requires certified sensors, agronomist sign-off and an authorized human approval workflow.</div>
+    </div>""")
+    evs = [e for e in run["events"][active] if e["day"] <= d]
+    sev_col = {"info": WATER, "warning": SOIL, "critical": DANGER, "success": OK}
+    st.markdown("**Recommendation feed** (latest first)")
+    for e in list(reversed(evs))[:8]:
+        html(f"""
+        <div class="feed-card" style="--sev:{sev_col[e['sev']]}">
+          <span class="badge" style="background:rgba(233,245,236,.08);color:{MUTED}">Day {e['day']+1}</span>
+          <span class="badge" style="background:{hex_rgba(sev_col[e['sev']], .16)};color:{sev_col[e['sev']]}">{e['sev'].upper()}</span>
+          <span class="feed-title"> {e['title']}</span>
+          <div class="feed-detail">{e['detail']}</div>
+        </div>""")
+        with st.expander(f"Rule trace · {e['title']}"):
+            st.json(e["trace"])
+    st.divider()
+    if not supervised:
+        st.info("Advisory mode: the agent recommends but stages no orders. Switch autonomy to **Supervised** in the sidebar to review and approve a dispatch plan.")
+        return
+    st.markdown(f"**Irrigation order queue — Day {d+1} · plan {active}**")
+    orders = []
+    for f in range(NF):
+        vol = float(A["alloc"][f, d])
+        if vol < 50:
+            continue
+        oid = f"ORD-{fp[:6].upper()}-{d+1:02d}-{FIELDS[f]['code']}"
+        key = (fp, active, d, FIELDS[f]["code"])
+        dec = st.session_state.decisions.get(key)
+        mix = ", ".join(f"{SOURCES[s]['short']} {A['route'][f, s, d]:,.0f}" for s in range(NS) if A["route"][f, s, d] > 1)
+        orders.append(dict(oid=oid, key=key, field=FIELDS[f]["code"], crop=FIELDS[f]["crop"],
+                           zone=ZONES[ZF[f]]["name"], vol=vol, mix=mix,
+                           window=ZONES[ZF[f]]["window"],
+                           status=dec["decision"] if dec else "PENDING"))
+    for mo in st.session_state.manual_orders:
+        if mo["fp"] == fp and mo["day"] == d:
+            f = mo["f"]
+            key = (fp, "MANUAL", d, FIELDS[f]["code"])
+            dec = st.session_state.decisions.get(key)
+            orders.append(dict(oid=mo["oid"], key=key, field=FIELDS[f]["code"], crop=FIELDS[f]["crop"],
+                               zone=ZONES[ZF[f]]["name"], vol=mo["vol"],
+                               mix="📲 Manual request · operator", window="On approval",
+                               status=dec["decision"] if dec else "PENDING"))
+    if not orders:
+        st.info("No irrigation orders today (rain refill or zero allocation).")
+        return
+    odf = pd.DataFrame([{k: o[k] for k in ("oid", "field", "crop", "zone", "vol", "mix", "window", "status")} for o in orders])
+    odf = odf.rename(columns={"oid": "Order", "field": "Field", "crop": "Crop", "zone": "Zone",
+                              "vol": "Volume m³", "mix": "Source mix (m³)", "window": "Window", "status": "Status"})
+    st.dataframe(odf, use_container_width=True, hide_index=True, height=330, key=f"queue_{d}_{active}",
+                 column_config={"Volume m³": st.column_config.NumberColumn(format="%.0f")})
+    pending = [o for o in orders if o["status"] == "PENDING"]
+    sel = st.multiselect("Select orders to decide", [o["oid"] for o in pending], key=f"ordersel_{d}_{active}")
+    note = st.text_input("Operator note (stored in the audit trail)", key="op_note", placeholder="e.g. verified soil probe readings on F05")
+    b1, b2, b3 = st.columns(3)
+    approve = b1.button(f"✅ Approve selected ({len(sel)})", type="primary", disabled=not sel, key=f"ap_{d}")
+    reject = b2.button(f"⛔ Reject selected ({len(sel)})", disabled=not sel, key=f"rj_{d}")
+    approve_all = b3.button(f"✅ Approve all pending ({len(pending)})", disabled=not pending, key=f"aa_{d}")
+
+    def decide(order_list, decision):
+        for o in order_list:
+            st.session_state.decisions[o["key"]] = dict(decision=decision, note=note, ts=datetime.now().isoformat())
+            db_log_decision(fp, d, active, o["oid"], o["field"], o["vol"], decision, note)
+        st.toast(f"{len(order_list)} order(s) {decision.lower()} — logged to SQLite audit trail",
+                 icon="✅" if decision == "APPROVED" else "⛔")
+
+    if approve:
+        decide([o for o in pending if o["oid"] in sel], "APPROVED"); st.rerun(scope="fragment")
+    if reject:
+        decide([o for o in pending if o["oid"] in sel], "REJECTED"); st.rerun(scope="fragment")
+    if approve_all:
+        decide(pending, "APPROVED"); st.rerun(scope="fragment")
+    n_ap = sum(o["status"] == "APPROVED" for o in orders)
+    n_rj = sum(o["status"] == "REJECTED" for o in orders)
+    if n_ap:
+        st.success(f"✅ {n_ap} order(s) approved by operator — dispatched to **simulated** actuators in tonight's window. "
+                   f"{n_rj} rejected. 🔒 No real hardware connected.")
+    approved_rows = [o for o in orders if o["status"] == "APPROVED"]
+    if approved_rows:
+        plan_csv = pd.DataFrame(approved_rows)[["oid", "field", "crop", "zone", "vol", "mix", "window"]].to_csv(index=False)
+        st.download_button("⬇ Download approved irrigation plan (CSV)", plan_csv,
+                           file_name=f"irrigation_plan_day{d+1}_{active.replace(' ', '_')}.csv",
+                           mime="text/csv", key=f"plan_{d}")
+    with st.expander("🗄 Audit trail (local SQLite · last 200 decisions · retained ≤500 rows)"):
+        adf = db_audit_df()
+        if adf.empty:
+            st.caption("No decisions recorded yet. Approve or reject an order above.")
+        else:
+            st.dataframe(adf, use_container_width=True, hide_index=True, height=260, key="audit_tbl")
+            st.download_button("⬇ Export audit trail (CSV)", adf.to_csv(index=False),
+                               file_name="acequia_audit.csv", mime="text/csv", key="audit_dl")
+            if not st.session_state.confirm_clear:
+                if st.button("🗑 Clear audit log", key="clear1"):
+                    st.session_state.confirm_clear = True; st.rerun(scope="fragment")
+            else:
+                c1, c2 = st.columns(2)
+                if c1.button("⚠️ Confirm permanent delete", key="clear2"):
+                    db().execute("DELETE FROM approvals"); db().commit()
+                    st.session_state.confirm_clear = False
+                    st.toast("Audit log cleared", icon="🗑"); st.rerun(scope="fragment")
+                if c2.button("Cancel", key="clear3"):
+                    st.session_state.confirm_clear = False; st.rerun(scope="fragment")
+
+
+def render_validation(run, d, active):
+    tests = run["tests"]
+    passed = int(tests.Passed.sum())
+    section_title("🧪", "Validation & Reproducibility",
+                  "Every run is checked against acceptance conditions: constraint feasibility, exact mass balance, "
+                  "shortage response, optimizer dominance, stability and determinism.")
+    html(f'<div class="ribbon"><span class="chip" style="border-color:{OK if passed == len(tests) else DANGER};'
+         f'color:{OK if passed == len(tests) else DANGER}">{"✅" if passed == len(tests) else "❌"} {passed}/{len(tests)} test groups passing</span>'
+         f'<span class="chip">Σ {int(tests.Checks.sum()):,} individual checks</span>'
+         f'<span class="chip dim">run {run["fp"]} · seed {run["cfg"].seed} · {run["cfg"].horizon} days</span></div>')
+    tdf = tests.copy()
+    tdf["Status"] = tdf.Passed.map({True: "✅ PASS", False: "❌ FAIL"})
+    st.dataframe(tdf[["Test", "Checks", "Observed", "Threshold", "Status"]],
+                 use_container_width=True, hide_index=True, key="val_tbl")
+    if st.button("🔁 Re-run validation checks now", key="reval"):
+        run["tests"] = validate_run(run)
+        p = int(run["tests"].Passed.sum())
+        st.toast(f"Validation re-run: {p}/{len(run['tests'])} passed", icon="🧪")
+        st.rerun(scope="fragment")
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        html(f"""
+        <div class="panel"><b>Reproducibility card</b><br>
+        <span class="small-note">Run ID <b>{run['fp']}</b> · seed <b>{run['cfg'].seed}</b> ·
+        scenario <b>{run['cfg'].scenario}</b> · supply factor {run['cfg'].supply:.2f} ·
+        heatwave +{run['cfg'].heat:.0f}% · conveyance {run['cfg'].canal:.0%} ·
+        Well B fault {'day ' + str(run['cfg'].fail_day) if run['cfg'].well_fail else 'off'} ·
+        urgency weight {run['cfg'].urgency:.1f} · horizon {run['cfg'].horizon} d<br>
+        Same seed + same parameters ⇒ byte-identical allocations (verified by the determinism test).
+        Data and decisions persist locally in <b>acequia_audit.db</b>. No telemetry, no network calls.</span></div>""")
+    with c2:
+        summary = strategy_summary(run)
+        bundle = dict(run_id=run["fp"], config=asdict(run["cfg"]),
+                      crops=run["crops"].to_dict("list"),
+                      metrics=summary.to_dict("list"),
+                      tests=tests.drop(columns=["Passed"]).assign(Passed=tests.Passed.astype(bool)).to_dict("list"),
+                      daily={n: dict(supply=A["supply"].tolist(), allocated=A["alloc"].sum(axis=0).tolist(),
+                                     demand=A["demand"].sum(axis=0).tolist(),
+                                     revenue_protected=A["rev_cum"].tolist(),
+                                     reservoir=A["store"].tolist())
+                             for n, A in run["strats"].items()})
+        st.download_button("⬇ Full run report (JSON)", json.dumps(bundle, indent=2),
+                           file_name=f"acequia_run_{run['fp']}.json", mime="application/json", key="val_json")
+        rows = []
+        for sd in STRATS:
+            A = run["strats"][sd["name"]]
+            for f in range(NF):
+                rows.append(dict(strategy=sd["name"], day=d + 1, field=FIELDS[f]["code"], crop=FIELDS[f]["crop"],
+                                 zone=ZONES[ZF[f]]["name"], demand_m3=round(float(A["demand"][f, d]), 1),
+                                 allocated_m3=round(float(A["alloc"][f, d]), 1),
+                                 met_frac=round(float(A["met"][f, d]), 4), ks=round(float(A["ks"][f, d]), 3)))
+        st.download_button(f"⬇ Day-{d+1} allocations, all strategies (CSV)",
+                           pd.DataFrame(rows).to_csv(index=False),
+                           file_name=f"allocations_day{d+1}.csv", mime="text/csv", key="val_csv")
+    separation_banner()
+    with st.expander("📐 Model card & assumptions"):
+        st.markdown("""
+- **Demand (simulated):** ETc = Kc·ET₀; stress Ks per FAO-56 depletion model; gross demand = net / application efficiency.
+  Daily net requirement = ETc + recovery of depletion above RAW over 6 days, capped at 14 mm/day.
+- **Soil balance:** Drₜ₊₁ = clamp(Drₜ + ETa − rain − net delivered, 0, TAW); overflow becomes deep percolation; residual asserted ≈ 0.
+- **Yield / revenue:** FAO-33 linear proxy, daily loss = value·area·Ky·(1 − ETa/ETc)/H. Modeled, not measured.
+- **Optimizer:** linear program (SciPy/HiGHS) maximizing Σ benefit·urgency·x − water cost, subject to per-source caps,
+  per-zone conveyance, per-field demand ceilings and citrus/table-grape survival floors (35% of ETc).
+- **Fairness:** Jain index over per-field demand satisfaction. **Equity vs revenue is a policy choice, surfaced not hidden.**
+- **Safety:** human approval gate on every staged order (including manual camera requests); SQLite audit trail;
+  simulation-only — no hardware interface exists in this build.
+        """)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Sidebar & callbacks
+# ─────────────────────────────────────────────────────────────────────────────
+DEFAULTS = dict(sb_scenario="Severe drought", sb_supply=0.40, sb_heat=22.0, sb_canal=1.0,
+                sb_fail=True, sb_failday=9, sb_urgency=0.8, sb_horizon=30, sb_seed=7,
+                sb_speed=1.2, sb_strategy="LP Optimizer", sb_autonomy="Supervised (human approves)")
+NAV = ["🎥 Field Cam", "🗺️ Command", "📈 Forecast & Demand", "⚖️ Strategy Lab",
+       "💧 Water Balance", "🤖 Agent & Approvals", "🧪 Validation"]
+
+
+def init_state():
+    for k, v in DEFAULTS.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+    for k, v in dict(clock=0.0, playing=True, nav=NAV[0], decisions={}, run=None,
+                     last_fp=None, boot_toasted=False, complete_toasted=False,
+                     confirm_clear=False, op_note="", manual_orders=[],
+                     cam_field="F05", cam_grade="Auto (scenario-linked)", cam_zoom=1.0,
+                     cam_hud=True, cam_scan=True, man_vol=600).items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+def on_scenario():
+    p = PRESETS.get(st.session_state.sb_scenario)
+    if p:
+        st.session_state.sb_supply, st.session_state.sb_heat = p
+
+
+def on_custom():
+    st.session_state.sb_scenario = "Custom"
+
+
+def do_reset():
+    for k, v in DEFAULTS.items():
+        st.session_state[k] = v
+    st.session_state.pop("crop_editor", None)
+    st.session_state.clock = 0.0
+    st.session_state.playing = True
+
+
+def do_random():
+    r = random.Random()
+    sc = r.choice(["Normal season", "Moderate drought", "Severe drought"])
+    st.session_state.sb_scenario = sc
+    st.session_state.sb_supply, st.session_state.sb_heat = PRESETS[sc]
+    st.session_state.sb_supply = float(np.clip(st.session_state.sb_supply + r.uniform(-0.1, 0.1), 0.3, 1.2))
+    st.session_state.sb_scenario = "Custom"
+    st.session_state.sb_canal = round(r.uniform(0.7, 1.0), 2)
+    st.session_state.sb_fail = r.random() < 0.6
+    st.session_state.sb_failday = r.randint(5, 20)
+    st.session_state.sb_seed = r.randint(0, 9999)
+    st.session_state.clock = 0.0
+    st.session_state.playing = True
+
+
+def sidebar() -> pd.DataFrame:
+    with st.sidebar:
+        html("""
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
+        <svg width="34" height="34" viewBox="0 0 40 40"><path d="M20 3 C20 3 8 18 8 26 a12 12 0 0 0 24 0 C32 18 20 3 20 3Z"
+        fill="none" stroke="#22d3ee" stroke-width="2.5"/><path d="M13 27 q7 -6 14 0 M13 31 q7 -6 14 0"
+        stroke="#a3e635" stroke-width="2" fill="none"/></svg>
+        <div><div class="wordmark" style="font-size:1.1rem">ACEQUIA</div>
+        <div class="brand-sub" style="font-size:.55rem">Water Allocation Intelligence</div></div></div>""")
+        st.caption("Verde Valley Cooperative · District 7 — 495 ha · 12 fields · 3 zones · 5 sources")
+        scene = field_scene()
+        with st.container(key="sidecam"):
+            if scene["kind"] == "photo":
+                st.image(scene["bytes"], use_container_width=True)
+            else:
+                html('<svg viewBox="0 0 300 130" xmlns="http://www.w3.org/2000/svg">'
+                     '<rect width="300" height="70" fill="#2f8fe0"/><rect y="70" width="300" height="60" fill="#3a2a1c"/>'
+                     '<path d="M0,70 L80,45 L160,70 L240,50 L300,70 Z" fill="#3f6f92"/>'
+                     '<g fill="#3f9d4f"><ellipse cx="40" cy="100" rx="30" ry="10"/><ellipse cx="120" cy="105" rx="34" ry="11"/>'
+                     '<ellipse cx="210" cy="100" rx="30" ry="10"/><ellipse cx="280" cy="108" rx="26" ry="9"/></g>'
+                     '<rect x="30" y="30" width="8" height="60" fill="#8a949c"/><polygon points="14,26 70,16 76,40 20,50" fill="#1d5c96" stroke="#dfe8ee" stroke-width="2"/>'
+                     '<rect x="22" y="52" width="26" height="22" rx="3" fill="#f2f5f4"/><text x="35" y="66" text-anchor="middle" fill="#1f7a38" font-size="6" font-weight="800">ACEQUIA</text>'
+                     '<path d="M150,80 q-25,-30 -50,-12 M150,80 q25,-30 50,-12" stroke="rgba(255,255,255,.8)" stroke-width="2.5" fill="none"/>'
+                     '<rect x="147" y="80" width="6" height="22" fill="#1d7fd6"/>'
+                     '<rect x="230" y="38" width="42" height="76" rx="8" fill="#101418"/><rect x="234" y="44" width="34" height="64" rx="4" fill="#f4f7f5"/>'
+                     '<rect x="234" y="44" width="34" height="12" fill="#1f6b35"/><rect x="238" y="88" width="26" height="10" rx="3" fill="#2e8b46"/></svg>')
+        st.caption("📷 District 7 field node — live telemetry in **🎥 Field Cam**")
+        st.markdown("##### 🌦️ Scenario")
+        st.selectbox("Supply scenario", list(PRESETS.keys()), key="sb_scenario", on_change=on_scenario)
+        st.slider("Surface supply factor (inflow & river)", 0.30, 1.20, step=0.05, key="sb_supply", on_change=on_custom,
+                  help="Scales reservoir inflow and river abstraction. Environmental flow is always reserved.")
+        st.slider("Heatwave intensity (+ET₀ %)", 0.0, 35.0, step=1.0, key="sb_heat", on_change=on_custom)
+        st.markdown("##### 🏗️ Infrastructure")
+        st.slider("Conveyance capacity (%)", 0.5, 1.0, step=0.05, key="sb_canal",
+                  format="%.2f", help="Scales canal/pipeline limits for all three zones.")
+        st.toggle("Simulate Well B pump failure", key="sb_fail")
+        st.slider("Failure starts (day)", 2, 25, key="sb_failday", disabled=not st.session_state.sb_fail)
+        st.markdown("##### 🧠 Policy")
+        st.selectbox("Active allocation strategy", STRAT_NAMES, key="sb_strategy")
+        st.radio("Autonomy level", ["Supervised (human approves)", "Advisory (recommend only)"], key="sb_autonomy")
+        st.slider("Stress urgency weight (LP)", 0.0, 2.0, step=0.1, key="sb_urgency",
+                  help="Boosts optimizer weight for fields already depleting their root zone.")
+        with st.expander("🌱 Crop parameters (editable)"):
+            edited = st.data_editor(
+                CROPS_DEFAULT, key="crop_editor", num_rows="fixed", hide_index=True,
+                disabled=["Crop", "Root (m)", "Tree floor"], use_container_width=True, height=330,
+                column_config={
+                    "Kc": st.column_config.NumberColumn(min_value=0.3, max_value=1.4, step=0.05, format="%.2f"),
+                    "MAD": st.column_config.NumberColumn(min_value=0.2, max_value=0.8, step=0.05, format="%.2f",
+                                                         help="Management allowable depletion (fraction of TAW)"),
+                    "Ky": st.column_config.NumberColumn(min_value=0.5, max_value=1.5, step=0.05, format="%.2f"),
+                    "Value ($/ha)": st.column_config.NumberColumn(min_value=500, max_value=20000, step=100)})
+        st.markdown("##### ⏱️ Playback & reproducibility")
+        st.slider("Speed (sim days / second)", 0.5, 4.0, step=0.25, key="sb_speed")
+        st.slider("Horizon (days)", 14, 60, step=1, key="sb_horizon")
+        st.number_input("Random seed", 0, 9999, key="sb_seed")
+        c1, c2 = st.columns(2)
+        c1.button("↺ Reset", on_click=do_reset, key="btn_reset")
+        c2.button("🎲 Randomize", on_click=do_random, key="btn_rand")
+        st.divider()
+        html('<div class="small-note">🛡 SIMULATION ONLY · synthetic data · local SQLite audit · '
+             'offline after install · no API keys · human approval required for any real operation.<br>'
+             'Tip: save the smart-irrigation photo as <b>farm_scene.jpg</b> beside app.py to use it as the camera feed.</div>')
+    return edited.copy()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live dashboard fragment
+# ─────────────────────────────────────────────────────────────────────────────
+
+@st.fragment(run_every=TICK)
+def live_dashboard():
+    run = st.session_state.run
+    cfg: Config = run["cfg"]
+    H = cfg.horizon
+    active = st.session_state.sb_strategy
+    A = run["strats"][active]
+
+    hdr, rib, prog = st.container(), st.container(), st.container()
+    t = st.columns([1.1, 1, 1, 1, 1.2, 4.2])
+    play_label = "⏸ Pause" if st.session_state.playing else "▶ Play"
+    if t[0].button(play_label, key="tr_play"):
+        st.session_state.playing = not st.session_state.playing
+        if st.session_state.playing and st.session_state.clock >= H:
+            st.session_state.clock = 0.0
+            st.session_state.complete_toasted = False
+    if t[1].button("⏮ −1d", key="tr_back"):
+        st.session_state.clock = max(0.0, st.session_state.clock - 1)
+        st.session_state.playing = False
+    if t[2].button("+1d ⏭", key="tr_fwd"):
+        st.session_state.clock = min(float(H), st.session_state.clock + 1)
+        st.session_state.playing = False
+    if t[3].button("⏭⏭ End", key="tr_end"):
+        st.session_state.clock = float(H)
+        st.session_state.playing = False
+    if t[4].button("⟲ Restart", key="tr_restart"):
+        st.session_state.clock = 0.0
+        st.session_state.playing = True
+        st.session_state.complete_toasted = False
+    t[5].markdown(f'<div style="text-align:right"><span class="chip dim">speed {st.session_state.sb_speed:.2f} d/s</span> '
+                  f'<span class="chip" style="border-color:{STRAT_COLOR[active]};color:{STRAT_COLOR[active]}">{active}</span></div>',
+                  unsafe_allow_html=True)
+
+    if st.session_state.playing:
+        st.session_state.clock = min(float(H), st.session_state.clock + st.session_state.sb_speed * TICK)
+        if st.session_state.clock >= H and not st.session_state.complete_toasted:
+            st.session_state.playing = False
+            st.session_state.complete_toasted = True
+            st.toast("Simulation complete — compare strategies in ⚖️ Strategy Lab, or ⟲ Restart", icon="🏁")
+    d = min(int(st.session_state.clock), H - 1)
+    day_date = (START_DATE + timedelta(days=d)).strftime("%b %d, %Y")
+    complete = st.session_state.clock >= H
+    badge = ('<span class="chip" style="border-color:#a3e635;color:#a3e635">✅ RUN COMPLETE</span>' if complete else
+             '<span class="chip"><span class="live-dot"></span> LIVE</span>' if st.session_state.playing else
+             '<span class="chip" style="border-color:#f59e0b;color:#f59e0b">⏸ PAUSED</span>')
+    with hdr:
+        html(f"""
+        <div class="brandbar">
+          <div style="display:flex;align-items:center;gap:14px">
+            <svg width="44" height="44" viewBox="0 0 40 40"><path d="M20 3 C20 3 8 18 8 26 a12 12 0 0 0 24 0 C32 18 20 3 20 3Z"
+            fill="rgba(34,211,238,.12)" stroke="#22d3ee" stroke-width="2.5"/>
+            <path d="M13 27 q7 -6 14 0 M13 31 q7 -6 14 0" stroke="#a3e635" stroke-width="2" fill="none"/></svg>
+            <div><div class="wordmark">ACEQUIA</div><div class="brand-sub">Autonomous Water Allocation Intelligence</div></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <span class="chip">📅 Day {d+1}/{H} · {day_date}</span>
+            <span class="chip">🌡️ ET₀ {run['weather'].et0[d]:.1f} mm · {run['weather'].tmax[d]:.0f}°C</span>
+            {badge}
+            <span class="chip" style="border-color:#f59e0b;color:#f59e0b">🛡 SIMULATION ONLY</span>
+          </div>
+        </div>""")
+    with rib:
+        sup, dem = float(A["supply"][d]), float(A["demand"][:, d].sum())
+        html(f'<div class="ribbon">'
+             f'<span class="chip" style="border-color:{DANGER if cfg.supply < 0.55 else SOIL}">{cfg.scenario} · supply factor {cfg.supply:.2f}</span>'
+             f'<span class="chip">Supply {sup:,.0f} m³ vs demand {dem:,.0f} m³ → {sup/dem:.0%} coverage</span>'
+             f'<span class="chip">🔥 ET₀ +{cfg.heat:.0f}% heatwave</span>'
+             + (f'<span class="chip" style="border-color:{DANGER};color:#f87171">⚠ Well B fault day {cfg.fail_day}–{cfg.fail_day+4}</span>' if cfg.well_fail else '')
+             + f'<span class="chip dim">{run["meta"]["area"]:.0f} ha · seed {cfg.seed} · run {run["fp"]}</span></div>')
+    with prog:
+        st.progress(min(1.0, st.session_state.clock / H),
+                    text=f"Simulation clock — Day {d+1} of {H} · {day_date}")
+
+    met_today = float(A["alloc"][:, d].sum() / max(A["demand"][:, d].sum(), 1e-9))
+    met_prev = float(A["alloc"][:, d-1].sum() / max(A["demand"][:, d-1].sum(), 1e-9)) if d else met_today
+    res_pct = A["store"][d] / RES_CAP
+    rev = A["rev_cum"][d] / 1000
+    crit = int(A["critical"][d])
+
+    def delta(cur, prev, inv=False):
+        dd = cur - prev
+        good = (dd <= 0) if inv else (dd >= 0)
+        col = OK if good else "#f87171"
+        arrow = "▲" if dd >= 0 else "▼"
+        return f'<span style="color:{col}">{arrow} {abs(dd):,.1f}</span>'
+
+    html('<div class="kpi-grid">'
+         + kpi("RESERVOIR", f"{res_pct:.0%}", "", WATER2,
+               delta(res_pct * 100, (A["store"][d-1] / RES_CAP * 100) if d else res_pct * 100),
+               ring(res_pct, WATER2), "Mirador storage")
+         + kpi("SUPPLY TODAY", f"{A['supply'][d]:,.0f}", "m³", WATER,
+               delta(A["supply"][d], A["supply"][d-1] if d else A["supply"][d]),
+               spark(A["supply"][:d+1], WATER), "all sources")
+         + kpi("DEMAND TODAY", f"{A['demand'][:, d].sum():,.0f}", "m³", SOIL,
+               delta(A["demand"][:, d].sum(), A["demand"][:, d-1].sum() if d else A["demand"][:, d].sum(), inv=True),
+               spark(A["demand"].sum(axis=0)[:d+1], SOIL), "simulated gross")
+         + kpi("DEMAND MET", f"{met_today:.0%}", "", CROP,
+               delta(met_today * 100, met_prev * 100), ring(met_today, CROP), active.split()[0])
+         + kpi("REVENUE PROTECTED", f"${rev:,.0f}", "k", OK,
+               delta(rev, (A["rev_cum"][d-1] / 1000) if d else rev),
+               spark(A["rev_cum"][:d+1] / 1000, OK), "FAO-33 modeled")
+         + kpi("FIELDS CRITICAL", f"{crit}", f"/ {NF}", DANGER if crit else OK,
+               delta(crit, A["critical"][d-1] if d else crit, inv=True),
+               spark(A["critical"][:d+1], DANGER if crit else OK), "Ks < 0.50")
+         + "</div>")
+
+    nav = st.radio("Section", NAV, horizontal=True, label_visibility="collapsed", key="nav")
+    if nav == NAV[0]:
+        render_fieldcam(run, d, active)
+    elif nav == NAV[1]:
+        render_command(run, d, active)
+    elif nav == NAV[2]:
+        render_forecast(run, d, active)
+    elif nav == NAV[3]:
+        render_lab(run, d, active)
+    elif nav == NAV[4]:
+        render_balance(run, d, active)
+    elif nav == NAV[5]:
+        render_agent(run, d, active)
     else:
-        st.session_state.upload_pack = None
+        render_validation(run, d, active)
+    html('<div class="small-note" style="margin-top:18px;text-align:center">'
+         'Acequia Intelligence · synthetic data · FAO-56 / FAO-33 proxies · SciPy HiGHS optimization · '
+         'human approval required for any real irrigation operation · © 2026 demo build</div>')
 
-    sec("2 · Add a manual observation", "✍️")
-    with st.form("manual_form", clear_on_submit=True):
-        m1, m2, m3, m4 = st.columns(4)
-        with m1:
-            mf_date = st.date_input("Date", value=pd.Timestamp.today(), key="mf_date")
-        with m2:
-            mf_market = st.selectbox("Market", list(MARKETS.keys()), key="mf_market")
-        with m3:
-            mf_crop = st.selectbox("Crop", list(CROPS.keys()), key="mf_crop")
-        with m4:
-            mf_price = st.number_input("Price (₹/q)", 1.0, 50000.0, 1500.0, 10.0, key="mf_price")
-        m5, m6, m7 = st.columns(3)
-        with m5:
-            mf_arr = st.number_input("Arrivals (tonnes)", 0.0, 5000.0, 100.0, 5.0, key="mf_arr")
-        with m6:
-            mf_grade = st.selectbox("Grade", ["FAQ", "A", "B"], key="mf_grade")
-        with m7:
-            mf_note = st.text_input("Note (evidence)", value="Phone quote from trader", key="mf_note")
-        if st.form_submit_button("➕ Add observation", type="primary", **stretch(st.form_submit_button)):
-            register_source("SRC-MANUAL", "Manual entry (user)", "manual-entry",
-                            "User-entered — verify before relying", "local://manual", 0.4,
-                            "Operator-entered observations; notes captured per record.")
-            oid = "MAN-" + hashlib.md5(os.urandom(8)).hexdigest()[:10]
-            row = dict(obs_id=oid, date=pd.Timestamp(mf_date).strftime("%Y-%m-%d"),
-                       market=mf_market, region=market_cfg(mf_market)["region"], crop=mf_crop,
-                       price=float(mf_price), arrivals=float(mf_arr), grade=mf_grade,
-                       source_id="SRC-MANUAL", kind="MANUAL", flag="ok",
-                       ingested_at=datetime.now().isoformat(timespec="seconds"))
-            db_insert_obs(pd.DataFrame([row])[OBS_COLS])
-            add_audit("manual-add", f"{oid} {mf_crop}@{mf_market} ₹{mf_price} · {mf_note}")
-            st.session_state.data_version += 1
-            st.toast(f"Added {oid} with evidence", icon="✍️")
-            st.rerun()
+# ─────────────────────────────────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────────────────────────────────
 
-    sec("3 · Records browser — search, filter, sort, select, edit, delete, undo", "🗂")
-    q1, q2, q3 = st.columns([1.6, 1, 1])
-    with q1:
-        st.text_input("Search (market / crop / source / kind)", key="rb_q",
-                      placeholder="e.g. tomato, vashi, UPL…")
-    with q2:
-        st.multiselect("Kind", sorted(clean["kind"].unique()), key="rb_kind")
-    with q3:
-        st.multiselect("Quality flag", sorted(clean["flag"].unique()), key="rb_flag")
-    q4, q5, q6 = st.columns([1.4, 1.2, 1])
-    with q4:
-        st.multiselect("Markets", sorted(clean["market"].unique()), key="rb_market",
-                       format_func=lambda m: market_cfg(m)["short"])
-    with q5:
-        st.multiselect("Crops", sorted(clean["crop"].unique()), key="rb_crop")
-    with q6:
-        st.selectbox("Sort", ["Date ↓ (newest)", "Price ↓", "Price ↑", "Market A→Z"], key="rb_sort")
-    df = records_query()
-    st.caption(f"{len(df):,} matching records · click rows to select (multi) · "
-               "click column headers to sort")
-    show = df[["obs_id", "date", "market", "crop", "price", "arrivals", "grade",
-               "kind", "flag", "source_id", "source_name", "ingested_at"]]
-    st.dataframe(show, hide_index=True, height=380, key="rec_sel",
-                 on_select="rerun", selection_mode="multi-row",
-                 column_config={"date": st.column_config.DateColumn("Date", format="DD MMM YY"),
-                                "price": st.column_config.NumberColumn("Price ₹/q", format="%.0f"),
-                                "arrivals": st.column_config.NumberColumn("Arrivals t", format="%.0f")},
-                 **stretch(st.dataframe))
-    ids = _selected_ids()
-    d1, d2, d3 = st.columns([1.2, 1, 1.6])
-    with d1:
-        st.markdown(f'<div class="ap-mini" style="margin-top:6px">{len(ids)} selected</div>',
-                    unsafe_allow_html=True)
-    with d2:
-        st.button(f"🗑 Delete selected ({len(ids)})", on_click=cb_delete,
-                  disabled=len(ids) == 0, **stretch(st.button))
-    with d3:
-        if st.session_state.undo:
-            n = len(st.session_state.undo[-1])
-            st.button(f"↩️ Undo last delete ({n} rows)", on_click=cb_undo, **stretch(st.button))
-    if len(ids) == 1:
-        row = df[df["obs_id"] == ids[0]].iloc[0]
-        with st.container(border=True):
-            st.markdown(f"**✏️ Edit {esc(ids[0])}** · {esc(row['market'])} · "
-                        f"{esc(row['crop'])} · {row['date'].strftime('%d %b %Y')}")
-            e1, e2, e3 = st.columns([1, 1, 1])
-            with e1:
-                st.number_input("New price (₹/q)", 1.0, 50000.0, float(row["price"]), 10.0, key="ed_price")
-            with e2:
-                st.selectbox("Grade", ["FAQ", "A", "B"],
-                             index=["FAQ", "A", "B"].index(row["grade"]) if row["grade"] in ["FAQ", "A", "B"] else 0,
-                             key="ed_grade")
-            with e3:
-                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                st.button("✔ Apply edit", on_click=cb_edit, **stretch(st.button))
-    st.download_button("⬇ Export cleaned dataset (CSV)", clean[OBS_COLS].to_csv(index=False),
-                       file_name="agripulse_cleaned.csv", mime="text/csv")
-
-    sec("4 · Evidence ledger — every observation has a source", "🧾")
-    src = data["sources"].copy()
-    counts = clean.groupby("source_id").size().rename("observations")
-    src = src.merge(counts, left_on="source_id", right_index=True, how="left").fillna({"observations": 0})
-    src["observations"] = src["observations"].astype(int)
-    st.dataframe(src[SRC_COLS + ["observations"]], hide_index=True,
-                 column_config={"reliability": st.column_config.ProgressColumn(
-                     "Reliability", min_value=0.0, max_value=1.0, format="%.2f")},
-                 **stretch(st.dataframe))
-    st.caption("Reliability is a governance hint (synthetic 0.50 · manual 0.40 · uploads 0.60), "
-               "not a statistical guarantee. Public datasets must be permitted exports; "
-               "licenses are recorded per source.")
-
-    sec("5 · Audit trail", "🕵️")
-    with st.expander("Recent actions (local, capped at 500)"):
-        audit = db_df("SELECT ts, action, detail FROM audit ORDER BY id DESC LIMIT 25")
-        st.dataframe(audit, hide_index=True, **stretch(st.dataframe))
-    with st.expander("About & governance"):
-        st.markdown("""- **Stack**: Streamlit · pandas · NumPy · scikit-learn · statsmodels ·
-Plotly · SQLite (stdlib). Single file, no API keys, fully offline after install.
-- **Separation policy**: observed records (green/solid), model predictions (amber/dashed),
-user assumptions (explicit inputs) are never blended silently.
-- **Evaluation policy**: strictly chronological holdouts, simple baselines always reported,
-interval coverage measured out-of-sample.
-- **Honesty policy**: no guarantee of future prices or profits, anywhere.
-- **Retention & privacy**: local `agripulse.db`; audit capped at 500 events; undo buffer is
-session-only; nothing leaves this machine.
-- **Reproducibility**: seed + data fingerprint + library versions embedded in every export.""")
-    st.caption("🔒 Local SQLite · retention-capped audit · nothing leaves your machine.")
-
-
-# ----------------------------------------------------------------------------- main
-def main() -> None:
-    st.set_page_config(page_title="AgriPulse · Farmgate Strategy Intelligence",
-                       page_icon="🌾", layout="wide", initial_sidebar_state="expanded")
+def main():
+    init_state()
     st.markdown(CSS, unsafe_allow_html=True)
-    init_db()
-    ensure_seed()
-    st.session_state.setdefault("data_version", 1)
-    st.session_state.setdefault("undo", [])
-    with st.spinner("Growing simulated market history & cleaning the ledger…"):
-        data = load_all(st.session_state.data_version)
-    if "sim" not in st.session_state:
-        st.session_state.sim = build_sim(int(meta_get("seed", str(DEFAULT_SEED))))
-    if "checks" not in st.session_state:
-        st.session_state.checks = run_self_checks(st.session_state.data_version, data["report"])
-    ctx = render_sidebar(data)
-    render_hero(data, ctx)
-    tabs = st.tabs(["📡 Live market", "🗺 Market explorer", "🔮 Forecast lab",
-                    "🧮 Scenario planner", "🗂 Data & evidence"])
-    with tabs[0]:
-        render_live(data)
-    with tabs[1]:
-        render_explorer(data)
-    with tabs[2]:
-        render_forecast(data)
-    with tabs[3]:
-        render_scenario(data, ctx)
-    with tabs[4]:
-        render_data(data)
-    st.markdown("---")
-    st.caption("🌾 AgriPulse · simulated demonstration · Streamlit + pandas + scikit-learn + "
-               "statsmodels + Plotly · SQLite ledger · data never leaves this machine · "
-               "no guarantee of future prices or profits.")
+    crops = sidebar()
+    cfg = Config(scenario=st.session_state.sb_scenario, supply=float(st.session_state.sb_supply),
+                 heat=float(st.session_state.sb_heat), canal=float(st.session_state.sb_canal),
+                 well_fail=bool(st.session_state.sb_fail), fail_day=int(st.session_state.sb_failday),
+                 urgency=float(st.session_state.sb_urgency), horizon=int(st.session_state.sb_horizon),
+                 seed=int(st.session_state.sb_seed))
+    fp_src = json.dumps([asdict(cfg), crops.round(4).to_dict("list")], sort_keys=True)
+    fp = hashlib.sha1(fp_src.encode()).hexdigest()[:12]
+    if st.session_state.run is None or st.session_state.last_fp != fp:
+        first = st.session_state.run is None
+        st.session_state.run = simulate(cfg, crops)
+        st.session_state.last_fp = fp
+        st.session_state.clock = 0.0
+        st.session_state.playing = True
+        st.session_state.complete_toasted = False
+        db_log_run(fp, cfg)
+        if first and not st.session_state.boot_toasted:
+            st.session_state.boot_toasted = True
+            st.toast("▶ Live drought simulation running — the field camera is streaming", icon="💧")
+        elif not first:
+            st.toast("Scenario updated — simulation recomputed & restarted", icon="🔁")
+    st.session_state.clock = min(st.session_state.clock, float(cfg.horizon))
+    live_dashboard()
 
 
-if __name__ == "__main__":
-    main()
+main()
